@@ -285,6 +285,7 @@ local function recPost(nm, args, res, pre)
 	end)
 end
 
+local onLearn
 local collectWatch, learned, watchSeen = {}, {}, {}
 local function fmtArg(v)
 	if type(v) == "table" then
@@ -303,6 +304,7 @@ local function watchFor(name)
 		local a = args[1]
 		if name == "CoinCollect" and type(a) == "table" and a[2] ~= nil then learned.coinExtra = a[2] end
 		n += 1
+		if onLearn then task.spawn(onLearn, name, args) end
 		if n <= 3 then
 			local parts = {}
 			for i = 1, args.n do parts[#parts + 1] = fmtArg(args[i]) end
@@ -773,8 +775,15 @@ local function matches(inst, def)
 	return false
 end
 local containers = {}
+local learnedContainers = {}
 local function findDrops(def)
 	local out = {}
+	local lc = learnedContainers[def.key]
+	if lc and lc.Parent then
+		for _, ch in ipairs(lc:GetChildren()) do
+			if ch:IsA("Model") or ch:IsA("BasePart") then out[#out + 1] = ch end
+		end
+	end
 	local ov = CFG.DropContainers[def.key]
 	if ov then
 		local ok, c = pcall(ov)
@@ -824,61 +833,122 @@ local function attrStr(o)
 	for k, v in pairs(o:GetAttributes()) do t[#t + 1] = k .. "=" .. tostring(v) end
 	return #t > 0 and table.concat(t, ",") or "-"
 end
--- diagnosa: tampilkan struktur drop + pantau event dari server selama 25 detik
+-- diagnosa: kelompok instance di workspace + apa yang muncul + event server (25 detik)
 local scanning = false
 local function dumpScan()
 	if scanning then return end
 	scanning = true
 	task.spawn(function()
-		Log("[SCAN] memindai workspace... (biarkan drop muncul selama 25 detik)")
-		local found = {}
-		for _, def in ipairs(COLLECT) do found[def.key] = {} end
-		local n = 0
+		Log("[SCAN] mulai (25 detik). Biarkan drop muncul di match.")
+		local plNames = {}
+		for _, pl in ipairs(Players:GetPlayers()) do plNames[#plNames + 1] = pl.Name end
+		local function isPlayerPath(p)
+			for _, nm in ipairs(plNames) do if p:find(nm, 1, true) then return true end end
+			return false
+		end
+		-- A. kelompok instance yang sudah ada (dalam Folder / langsung di workspace)
+		local groups, n = {}, 0
 		for _, o in ipairs(workspace:GetDescendants()) do
 			n += 1
 			if n % 2500 == 0 then task.wait() end
-			for _, def in ipairs(COLLECT) do
-				local f = found[def.key]
-				if #f < 3 and matches(o, def) then f[#f + 1] = o end
+			local par = o.Parent
+			if par and (o:IsA("Model") or o:IsA("BasePart")) and (par:IsA("Folder") or par == workspace) then
+				local key = par:GetFullName()
+				local g = groups[key]
+				if not g then g = {count = 0, sample = o, key = key} groups[key] = g end
+				g.count += 1
 			end
 		end
-		for _, def in ipairs(COLLECT) do
-			local f = found[def.key]
-			if #f == 0 then
-				Log(("[SCAN] %s: TIDAK ada instance cocok di workspace"):format(def.label))
-			else
-				for _, o in ipairs(f) do
-					Log(("[SCAN] %s: %s [%s] id=%s attr=%s"):format(def.label, o:GetFullName(), o.ClassName, tostring(dropId(o)), attrStr(o)))
-				end
-			end
+		local list = {}
+		for _, g in pairs(groups) do
+			if g.count >= 3 and not isPlayerPath(g.key) then list[#list + 1] = g end
 		end
-		local names = {}
-		for _, ch in ipairs(workspace:GetChildren()) do
-			if #names < 25 then names[#names + 1] = ch.Name end
+		table.sort(list, function(x, y) return x.count > y.count end)
+		if #list == 0 then Log("[SCAN] tidak ada kelompok instance (>=3) di Folder workspace") end
+		for i = 1, math.min(#list, 10) do
+			local g = list[i]
+			Log(("[SCAN] grup %s x%d contoh='%s' [%s] id=%s attr=%s"):format(g.key, g.count, g.sample.Name, g.sample.ClassName, tostring(dropId(g.sample)), attrStr(g.sample)))
 		end
-		Log("[SCAN] isi workspace: " .. table.concat(names, ", "))
-		-- pantau RemoteEvent dari server
-		local conns, seen = {}, {}
-		if Remotes then
-			for _, r in ipairs(Remotes:GetChildren()) do
-				if r:IsA("RemoteEvent") then
-					conns[#conns + 1] = r.OnClientEvent:Connect(function(...)
-						seen[r.Name] = (seen[r.Name] or 0) + 1
-						if seen[r.Name] <= 2 then
-							local a = table.pack(...)
-							local parts = {}
-							for i = 1, math.min(a.n, 5) do parts[#parts + 1] = fmtArg(a[i]) end
-							Log(("[SCAN] server→client %s(%s)"):format(r.Name, table.concat(parts, ", ")))
-						end
-					end)
-				end
+		-- B. instance yang muncul baru selama scan (workspace + kamera)
+		local live, conns = {}, {}
+		local function onAdd(o)
+			if not (o:IsA("Model") or o:IsA("BasePart")) then return end
+			local par = o.Parent
+			if not par then return end
+			local key = par:GetFullName() .. " [" .. o.ClassName .. "]"
+			local g = live[key]
+			if not g then g = {count = 0, sample = o, key = key} live[key] = g end
+			g.count += 1
+		end
+		conns[#conns + 1] = workspace.DescendantAdded:Connect(onAdd)
+		local cam = workspace.CurrentCamera
+		if cam then conns[#conns + 1] = cam.DescendantAdded:Connect(onAdd) end
+		-- C. event dari server (semua RemoteEvent di ReplicatedStorage)
+		local seen = {}
+		for _, r in ipairs(RS:GetDescendants()) do
+			if r:IsA("RemoteEvent") then
+				conns[#conns + 1] = r.OnClientEvent:Connect(function(...)
+					seen[r.Name] = (seen[r.Name] or 0) + 1
+					if seen[r.Name] <= 2 then
+						local a = table.pack(...)
+						local parts = {}
+						for i = 1, math.min(a.n, 5) do parts[#parts + 1] = fmtArg(a[i]) end
+						Log(("[SCAN] server→client %s(%s)"):format(r.Name, table.concat(parts, ", ")))
+					end
+				end)
 			end
 		end
 		task.wait(25)
 		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+		local ll = {}
+		for _, g in pairs(live) do
+			if not isPlayerPath(g.key) then ll[#ll + 1] = g end
+		end
+		table.sort(ll, function(x, y) return x.count > y.count end)
+		if #ll == 0 then Log("[SCAN] tidak ada instance baru muncul selama scan") end
+		for i = 1, math.min(#ll, 8) do
+			local g = ll[i]
+			Log(("[SCAN] baru: %s x%d contoh='%s' id=%s attr=%s"):format(g.key, g.count, g.sample.Name, tostring(dropId(g.sample)), attrStr(g.sample)))
+		end
 		Log("[SCAN] selesai. Kirim isi Log ini ke saya.")
 		scanning = false
 	end)
+end
+
+-- belajar dari pengambilan manual: temukan instance dengan ID itu & pakai foldernya
+onLearn = function(name, args)
+	local def
+	for _, d in ipairs(COLLECT) do if d.remote == name then def = d end end
+	if not def then return end
+	local id = args[1]
+	if type(id) == "table" then id = id[1] end
+	if id == nil then return end
+	local found
+	local n = 0
+	local roots = {workspace}
+	if workspace.CurrentCamera then roots[2] = workspace.CurrentCamera end
+	for _, root in ipairs(roots) do
+		for _, o in ipairs(root:GetDescendants()) do
+			n += 1
+			if n % 4000 == 0 then task.wait() end
+			if o:IsA("Model") or o:IsA("BasePart") then
+				local hit = false
+				for _, k in ipairs(ID_KEYS) do
+					local a = o:GetAttribute(k)
+					if a ~= nil and tostring(a) == tostring(id) then hit = true break end
+				end
+				if not hit and (o.Name == tostring(id) or o.Name:match("[_%s]" .. tostring(id) .. "$")) then hit = true end
+				if hit then found = o break end
+			end
+		end
+		if found then break end
+	end
+	if found and found.Parent then
+		learnedContainers[def.key] = found.Parent
+		Log(("[LEARN] %s id=%s ada di %s → folder '%s' dipakai untuk auto collect"):format(def.label, tostring(id), found:GetFullName(), found.Parent:GetFullName()))
+	else
+		Log(("[LEARN] %s id=%s TIDAK ditemukan sebagai instance (drop bukan objek workspace biasa)"):format(def.label, tostring(id)))
+	end
 end
 
 task.spawn(function()
