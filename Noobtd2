@@ -282,23 +282,48 @@ local function recPost(nm, args, res, pre)
 	end)
 end
 
-local function handle(old, method, self, ...)
-	if Rec.on and typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
-		local nm = self.Name
-		if nm == "PlaceTower" or nm == "TowerAction" then
-			local args = table.pack(...)
-			local pre
-			pcall(function() pre = recPre(nm) end)
-			if method and setnamecallmethod then setnamecallmethod(method) end
-			local res = table.pack(old(self, ...))
-			if pre then pcall(recPost, nm, args, res, pre) end
-			return table.unpack(res, 1, res.n)
-		end
-	end
-	return old(self, ...)
+local busy = setmetatable({}, {__mode = "k"})
+local spySeen = {}
+local function spy(kind, nm, args)
+	if not Rec.on then return end
+	local key = kind .. ":" .. nm
+	if spySeen[key] == Rec then return end -- 1x per sesi record
+	spySeen[key] = Rec
+	local parts = {}
+	for i = 1, math.min(args.n or 0, 4) do parts[#parts + 1] = tostring(args[i]) end
+	Log(("[SPY] %s remote '%s' (%s)"):format(kind, nm, table.concat(parts, ", ")))
 end
 
-local hookOk = false
+local function handle(old, method, self, ...)
+	local co = coroutine.running()
+	if busy[co] or not Rec.on or typeof(self) ~= "Instance" or (checkcaller and checkcaller()) then
+		return old(self, ...)
+	end
+	local nm = self.Name
+	local args = table.pack(...)
+	if nm ~= "PlaceTower" and nm ~= "TowerAction" then
+		pcall(spy, "Invoke", nm, args)
+		if method and setnamecallmethod then setnamecallmethod(method) end
+		return old(self, ...)
+	end
+	local pre
+	pcall(function() pre = recPre(nm) end)
+	busy[co] = true
+	if method and setnamecallmethod then setnamecallmethod(method) end
+	local r = table.pack(pcall(old, self, ...))
+	busy[co] = nil
+	if not r[1] then error(r[2], 0) end
+	local out = table.pack(table.unpack(r, 2, r.n))
+	if pre then
+		local ok, err = pcall(recPost, nm, args, out, pre)
+		if not ok then Log("[REC] error: " .. tostring(err)) end
+	else
+		Log("[REC] gagal membaca state awal untuk " .. nm)
+	end
+	return table.unpack(out, 1, out.n)
+end
+
+local hookOk, hookInfo = false, ""
 local function installHook()
 	if hookmetamethod and getnamecallmethod and newcclosure then
 		local old
@@ -306,10 +331,15 @@ local function installHook()
 			old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
 				local m = getnamecallmethod()
 				if m == "InvokeServer" then return handle(old, m, self, ...) end
+				if m == "FireServer" and Rec.on and typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
+					local args = table.pack(...)
+					pcall(spy, "Fire", self.Name, args)
+					if setnamecallmethod then setnamecallmethod(m) end
+				end
 				return old(self, ...)
 			end))
 		end)
-		if ok and old then hookOk = true return end
+		if ok and old then hookOk = true hookInfo = "namecall" end
 	end
 	if hookfunction and newcclosure then
 		local old
@@ -318,7 +348,7 @@ local function installHook()
 				return handle(old, nil, self, ...)
 			end))
 		end)
-		if ok and old then hookOk = true end
+		if ok and old then hookOk = true hookInfo = hookInfo .. "+function" end
 	end
 end
 
@@ -899,7 +929,7 @@ Log(("Config dipulihkan: Speed=%s | AutoSkip=%s (stop: %s) | AutoPlayAgain=%s | 
 installHook()
 refreshList()
 Log(("Akun: %s (%d) | Macro terpilih: %s"):format(LP.Name, LP.UserId, tostring(Cfg.selected)))
-Log("TD Macro dimuat. Hook remote: " .. (hookOk and "OK" or "TIDAK TERSEDIA") .. " | File system: " .. (hasFS and "OK" or "tidak ada"))
+Log("TD Macro dimuat. Hook remote: " .. (hookOk and ("OK (" .. hookInfo .. ")") or "TIDAK TERSEDIA") .. " | File system: " .. (hasFS and "OK" or "tidak ada"))
 if not Remotes then Log("PERINGATAN: ReplicatedStorage.Remotes tidak ditemukan") end
 showMini() -- auto minimize saat pertama execute
 
