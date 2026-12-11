@@ -40,7 +40,7 @@ local Rec = {on = false, steps = {}, idMap = {}, placed = 0}
 local Play = {running = false, token = 0}
 local Macro = {steps = {}}
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
-	collectMat = false, collectGB = false, collectCoin = false}
+	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4}
 
 ----------------------------------------------------------------------
 -- LOG
@@ -955,7 +955,7 @@ task.spawn(function()
 	local collected, counts, lastHint, wasOn = {}, {}, {}, {}
 	local lastSummary, lastPurge, lastTotal, lastDeep = os.clock(), os.clock(), 0, {}
 	while alive do
-		task.wait(0.4)
+		task.wait(math.clamp(tonumber(Cfg.collectDelay) or 0.4, 0.05, 30))
 		local now = os.clock()
 		for _, def in ipairs(COLLECT) do
 			if Cfg[def.key] then
@@ -1243,6 +1243,21 @@ toggle(pa, "Auto Play Again", Cfg.autoReplay, function(v) Cfg.autoReplay = v sav
 toggle(pa, "Auto Collect Material", Cfg.collectMat, function(v) Cfg.collectMat = v saveSettings() end)
 toggle(pa, "Auto Collect Gingerbread", Cfg.collectGB, function(v) Cfg.collectGB = v saveSettings() end)
 toggle(pa, "Auto Collect Coin", Cfg.collectCoin, function(v) Cfg.collectCoin = v saveSettings() end)
+mk("TextLabel", {Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = "Jeda auto collect (detik, 0.05 - 30)", TextColor3 = Color3.fromRGB(170, 170, 180), Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left}, pa)
+local delayBox = mk("TextBox", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = PANEL, Text = tostring(Cfg.collectDelay), PlaceholderText = "0.4", TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false}, pa)
+corner(delayBox)
+delayBox.FocusLost:Connect(function()
+	local v = tonumber((delayBox.Text:gsub(",", ".")))
+	if not v then
+		delayBox.Text = tostring(Cfg.collectDelay)
+		return
+	end
+	v = math.clamp(v, 0.05, 30)
+	Cfg.collectDelay = v
+	delayBox.Text = tostring(v)
+	saveSettings()
+	Log("Jeda auto collect diatur: " .. v .. " detik")
+end)
 button(pa, "Scan Drop (diagnosa)", PANEL, function() dumpScan() showWin() selectTab("Log") end)
 
 -- PAGE: Log
