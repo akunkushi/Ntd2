@@ -24,6 +24,8 @@ local CFG = {
 	CashNames = {"Cash", "Money", "Coins", "Gold"},
 	WaveNames = {"Wave", "CurrentWave", "WaveNumber"},
 	SpeedNames = {"GameSpeed", "Speed", "SpeedMultiplier"},
+	DropContainers = {}, -- override manual, contoh: collectCoin = function() return workspace.Coins end
+	CoinExtra = 2,       -- elemen ke-2 untuk CoinCollect {id, extra} jika tidak bisa dipelajari
 	TrustPlaceResultAsId = false, -- true jika PlaceTower mengembalikan ID tower (angka)
 	-- Override manual, contoh: CashGetter = function() return LP.leaderstats.Cash.Value end
 	CashGetter = nil, WaveGetter = nil, SpeedGetter = nil,
@@ -37,7 +39,8 @@ local S = {clock = 0, wave = nil, waveStart = 0, speed = 1, speedTracked = 1, ma
 local Rec = {on = false, steps = {}, idMap = {}, placed = 0}
 local Play = {running = false, token = 0}
 local Macro = {steps = {}}
-local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false}
+local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
+	collectMat = false, collectGB = false, collectCoin = false}
 
 ----------------------------------------------------------------------
 -- LOG
@@ -282,6 +285,33 @@ local function recPost(nm, args, res, pre)
 	end)
 end
 
+local collectWatch, learned, watchSeen = {}, {}, {}
+local function fmtArg(v)
+	if type(v) == "table" then
+		local t = {}
+		for _, x in ipairs(v) do t[#t + 1] = fmtArg(x) end
+		return "{" .. table.concat(t, ", ") .. "}"
+	end
+	return tostring(v)
+end
+local function watchFor(name)
+	local n = 0
+	collectWatch[name] = function(args)
+		local now = os.clock()
+		if watchSeen[name] and now - watchSeen[name] < 0.03 then return end -- dedupe hook ganda
+		watchSeen[name] = now
+		local a = args[1]
+		if name == "CoinCollect" and type(a) == "table" and a[2] ~= nil then learned.coinExtra = a[2] end
+		n += 1
+		if n <= 3 then
+			local parts = {}
+			for i = 1, args.n do parts[#parts + 1] = fmtArg(args[i]) end
+			Log(("[COLLECT] game memanggil %s(%s)"):format(name, table.concat(parts, ", ")))
+		end
+	end
+end
+watchFor("MaterialCollect") watchFor("GingerbreadCollect") watchFor("CoinCollect")
+
 local busy = setmetatable({}, {__mode = "k"})
 local spySeen = {}
 local function spy(kind, nm, args)
@@ -331,10 +361,15 @@ local function installHook()
 			old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
 				local m = getnamecallmethod()
 				if m == "InvokeServer" then return handle(old, m, self, ...) end
-				if m == "FireServer" and Rec.on and typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
-					local args = table.pack(...)
-					pcall(spy, "Fire", self.Name, args)
-					if setnamecallmethod then setnamecallmethod(m) end
+				if m == "FireServer" and typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
+					local nm = self.Name
+					local w = collectWatch[nm]
+					if w or Rec.on then
+						local args = table.pack(...)
+						if w then pcall(w, args) end
+						if Rec.on then pcall(spy, "Fire", nm, args) end
+						if setnamecallmethod then setnamecallmethod(m) end
+					end
 				end
 				return old(self, ...)
 			end))
@@ -349,6 +384,16 @@ local function installHook()
 			end))
 		end)
 		if ok and old then hookOk = true hookInfo = hookInfo .. "+function" end
+		local oldF
+		pcall(function()
+			oldF = hookfunction(Instance.new("RemoteEvent").FireServer, newcclosure(function(self, ...)
+				if typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
+					local w = collectWatch[self.Name]
+					if w then pcall(w, table.pack(...)) end
+				end
+				return oldF(self, ...)
+			end))
+		end)
 	end
 end
 
@@ -686,6 +731,135 @@ task.spawn(function() -- auto play again
 end)
 
 ----------------------------------------------------------------------
+-- AUTO COLLECT (material / gingerbread / coin)
+----------------------------------------------------------------------
+local COLLECT = {
+	{key = "collectMat", label = "Material", remote = "MaterialCollect", kw = {"material"}, pair = false},
+	{key = "collectGB", label = "Gingerbread", remote = "GingerbreadCollect", kw = {"gingerbread"}, pair = false},
+	{key = "collectCoin", label = "Coin", remote = "CoinCollect", kw = {"coin"}, pair = true},
+}
+local GENERIC = {drops = true, drop = true, pickups = true, pickup = true, collectibles = true, items = true}
+local ID_KEYS = {"ID", "Id", "id", "DropId", "DropID", "UID", "UniqueId"}
+local function nameHas(n, kws)
+	n = tostring(n):lower()
+	for _, k in ipairs(kws) do
+		if n:find(k, 1, true) then return true end
+	end
+	return false
+end
+local function dropId(inst)
+	for _, k in ipairs(ID_KEYS) do
+		local a = inst:GetAttribute(k)
+		if a ~= nil then return tonumber(a) or a end
+		local v = inst:FindFirstChild(k)
+		if v and v:IsA("ValueBase") then return tonumber(v.Value) or v.Value end
+	end
+	return tonumber(inst.Name) or tonumber(inst.Name:match("%d+"))
+end
+local containers = {}
+local function findDrops(def)
+	local out = {}
+	local ov = CFG.DropContainers[def.key]
+	if ov then
+		local ok, c = pcall(ov)
+		if ok and c then for _, ch in ipairs(c:GetChildren()) do out[#out + 1] = ch end end
+		return out
+	end
+	local c = containers[def.key]
+	if not (c and c.Parent) then
+		c = nil
+		for _, ch in ipairs(workspace:GetChildren()) do
+			if ch:IsA("Folder") and nameHas(ch.Name, def.kw) then c = ch break end
+		end
+		containers[def.key] = c
+	end
+	if c then for _, ch in ipairs(c:GetChildren()) do out[#out + 1] = ch end end
+	for _, ch in ipairs(workspace:GetChildren()) do
+		if ch:IsA("Folder") then
+			if GENERIC[ch.Name:lower()] then
+				for _, d in ipairs(ch:GetChildren()) do
+					if nameHas(d.Name, def.kw) or nameHas(d:GetAttribute("Type") or "", def.kw) then out[#out + 1] = d end
+				end
+			end
+		elseif nameHas(ch.Name, def.kw) then
+			out[#out + 1] = ch
+		end
+	end
+	return out
+end
+task.spawn(function()
+	local collected, counts, lastSeen, lastHint = {}, {}, {}, {}
+	local lastSummary, lastPurge, lastTotal = os.clock(), os.clock(), 0
+	while alive do
+		task.wait(0.4)
+		local now = os.clock()
+		for _, def in ipairs(COLLECT) do
+			if Cfg[def.key] then
+				local rem = R(def.remote)
+				local ok, drops = pcall(findDrops, def)
+				if ok and rem then
+					if #drops > 0 then lastSeen[def.key] = now end
+					local fired = 0
+					for _, d in ipairs(drops) do
+						local id = dropId(d)
+						if id ~= nil then
+							local k = def.key .. ":" .. tostring(id)
+							if not collected[k] then
+								collected[k] = now
+								local arg = id
+								if def.pair then
+									local extra = d:GetAttribute("Value") or d:GetAttribute("Amount") or learned.coinExtra or CFG.CoinExtra
+									arg = {id, extra}
+								end
+								pcall(function() rem:FireServer(arg) end)
+								counts[def.key] = (counts[def.key] or 0) + 1
+								fired += 1
+								if fired >= 15 then break end
+							end
+						elseif not lastHint["id" .. def.key] then
+							lastHint["id" .. def.key] = true
+							Log(("[COLLECT] %s: tidak bisa membaca ID dari %s"):format(def.label, d:GetFullName()))
+						end
+					end
+				elseif not rem and not lastHint["rem" .. def.key] then
+					lastHint["rem" .. def.key] = true
+					Log("[COLLECT] remote tidak ditemukan: " .. def.remote)
+				end
+				if now - (lastSeen[def.key] or lastHint["start" .. def.key] or now) > 90 and now - (lastHint["t" .. def.key] or 0) > 90 then
+					lastHint["t" .. def.key] = now
+					local names = {}
+					for _, ch in ipairs(workspace:GetChildren()) do
+						if #names < 18 then names[#names + 1] = ch.Name end
+					end
+					Log(("[COLLECT] %s: drop tidak terlihat. Isi workspace: %s"):format(def.label, table.concat(names, ", ")))
+				end
+				lastHint["start" .. def.key] = lastHint["start" .. def.key] or now
+			else
+				lastSeen[def.key] = nil
+				lastHint["start" .. def.key] = nil
+			end
+		end
+		if now - lastPurge > 20 then
+			lastPurge = now
+			for k, t in pairs(collected) do if now - t > 15 then collected[k] = nil end end
+		end
+		if now - lastSummary > 10 then
+			lastSummary = now
+			local total, parts = 0, {}
+			for _, def in ipairs(COLLECT) do
+				local c = counts[def.key] or 0
+				total += c
+				if Cfg[def.key] then parts[#parts + 1] = def.label .. " " .. c end
+			end
+			if total ~= lastTotal then
+				lastTotal = total
+				Log("Auto collect total: " .. table.concat(parts, " | "))
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------------
 -- UI
 ----------------------------------------------------------------------
 loadSettings() -- muat config terakhir SEBELUM UI dibuat, supaya tombol langsung sesuai
@@ -887,6 +1061,9 @@ local stopBox = mk("TextBox", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 =
 corner(stopBox)
 stopBox.FocusLost:Connect(function() Cfg.skipStop = stopBox.Text saveSettings() end)
 toggle(pa, "Auto Play Again", Cfg.autoReplay, function(v) Cfg.autoReplay = v saveSettings() end)
+toggle(pa, "Auto Collect Material", Cfg.collectMat, function(v) Cfg.collectMat = v saveSettings() end)
+toggle(pa, "Auto Collect Gingerbread", Cfg.collectGB, function(v) Cfg.collectGB = v saveSettings() end)
+toggle(pa, "Auto Collect Coin", Cfg.collectCoin, function(v) Cfg.collectCoin = v saveSettings() end)
 
 -- PAGE: Log
 logHolder = pages["Log"]
@@ -926,6 +1103,7 @@ env.__TDMACRO = {destroy = destroy}
 Log(("Config dipulihkan: Speed=%s | AutoSkip=%s (stop: %s) | AutoPlayAgain=%s | AutoPlayRejoin=%s"):format(
 	Cfg.speedMode > 0 and ("x" .. Cfg.speedMode) or "OFF", Cfg.autoSkip and "ON" or "OFF",
 	(Cfg.skipStop ~= "" and Cfg.skipStop or "-"), Cfg.autoReplay and "ON" or "OFF", Cfg.autoPlayJoin and "ON" or "OFF"))
+Log(("Auto collect: Material=%s | Gingerbread=%s | Coin=%s"):format(Cfg.collectMat and "ON" or "OFF", Cfg.collectGB and "ON" or "OFF", Cfg.collectCoin and "ON" or "OFF"))
 installHook()
 refreshList()
 Log(("Akun: %s (%d) | Macro terpilih: %s"):format(LP.Name, LP.UserId, tostring(Cfg.selected)))
