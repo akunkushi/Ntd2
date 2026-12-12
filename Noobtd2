@@ -1,6 +1,6 @@
 --====================================================================
 -- TD MACRO (Record / Play) - untuk Delta Mobile - Private Server
--- VERSI SAAT INI: v1.15
+-- VERSI SAAT INI: v1.17
 --
 -- RIWAYAT VERSI
 -- v1.0  Record/Play, Save/Load/Delete, vote speed, auto skip, Play Again, minimize
@@ -19,8 +19,10 @@
 -- v1.13 Macro berdasarkan wave + cash (tidak menunggu waktu record); opsi "Ikuti waktu record"
 -- v1.14 Upgrade lebih andal saat bermain dengan pemain lain: tower diikat ke objeknya, alasan penolakan server dicatat & diklasifikasi
 -- v1.15 ID tower dipelajari otomatis dari upgrade/target MANUAL (cukup 2 tower berbeda), tanpa perlu Record ulang
+-- v1.16 Folder tower dicari rekursif (mis. Workspace.Game.Actors.Towers) & ID dibaca dari akhiran nama tower (Nama.3)
+-- v1.17 Tower ber-enchant/trait (EnchantGlint_*) tidak lagi dilewati karena beda nama; pencarian tower sampai sub-model; tunggu spawn lebih lama
 --====================================================================
-local VERSION = "v1.15"
+local VERSION = "v1.17"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -177,7 +179,7 @@ local function cashStr()
 end
 
 -- tower folder (untuk deteksi ID tower baru)
-local towerFolder
+local towerFolder, towerSearchAt
 local function getTowerFolder()
 	if Cfg.towerFolderName == "@workspace" then return workspace end
 	if towerFolder and towerFolder.Parent then return towerFolder end
@@ -189,18 +191,38 @@ local function getTowerFolder()
 		local n = c.Name:lower()
 		if n == "towers" or n == "tower" or n == "activetowers" then towerFolder = c return c end
 	end
+	-- cari lebih dalam (mis. Workspace.Game.Actors.Towers), dibatasi tiap 3 detik
+	if os.clock() - (towerSearchAt or -10) > 3 then
+		towerSearchAt = os.clock()
+		for _, nm in ipairs({"Towers", "ActiveTowers", "Tower"}) do
+			local f = workspace:FindFirstChild(nm, true)
+			if f and (f:IsA("Folder") or f:IsA("Model")) then towerFolder = f return f end
+		end
+	end
+end
+local function towerKids(f)
+	local out = {}
+	for _, c in ipairs(f:GetChildren()) do
+		out[#out + 1] = c
+		if f ~= workspace and not c:IsA("BasePart") then
+			for _, d in ipairs(c:GetChildren()) do
+				if d:IsA("Model") then out[#out + 1] = d end
+			end
+		end
+	end
+	return out
 end
 local function snap()
 	local f = getTowerFolder()
 	if not f then return nil end
 	local t = {}
-	for _, c in ipairs(f:GetChildren()) do t[c] = true end
+	for _, c in ipairs(towerKids(f)) do t[c] = true end
 	return t
 end
 local function newTower(before)
 	local f = getTowerFolder()
 	if not f or not before then return nil end
-	for _, c in ipairs(f:GetChildren()) do
+	for _, c in ipairs(towerKids(f)) do
 		if not before[c] then return c end
 	end
 end
@@ -234,6 +256,9 @@ local function idFromInst(i)
 		local v = i:FindFirstChild(k)
 		if v and v:IsA("ValueBase") then return v.Value end
 	end
+	-- nama seperti "EnchantGlint_Brutal.3" → ID = angka setelah titik terakhir
+	local suffix = i.Name:match("%.(%d+)$")
+	if suffix then return tonumber(suffix) end
 	return tonumber(i.Name)
 end
 local function hzDist(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Z - b.Z) ^ 2) end
@@ -321,7 +346,7 @@ local function dumpPlace(res, pos, t0)
 	end
 	table.sort(near, function(a, b) return a.d < b.d end)
 	for i = 1, math.min(#near, 4) do
-		Log(("[DEBUG] dekat %.1f: %s [%s] %s"):format(near[i].d, near[i].o:GetFullName(), near[i].o.ClassName, attrS(near[i].o)))
+		Log(("[DEBUG] dekat %.1f: '%s' [%s] id=%s induk=%s %s"):format(near[i].d, near[i].o.Name, near[i].o.ClassName, tostring(idFromInst(near[i].o)), near[i].o.Parent and near[i].o.Parent:GetFullName() or "?", attrS(near[i].o)))
 	end
 	if #near == 0 then Log("[DEBUG] tidak ada objek tower terlihat di dekat posisi place") end
 	for name, e in pairs(evLast) do
@@ -363,7 +388,7 @@ end
 local function towerById(id)
 	local f = getTowerFolder()
 	if not f or id == nil then return nil end
-	for _, c in ipairs(f:GetChildren()) do
+	for _, c in ipairs(towerKids(f)) do
 		if idFromInst(c) == id then return c end
 	end
 end
@@ -383,7 +408,7 @@ local function towerAtPos(pos)
 	local f = getTowerFolder()
 	if not f then return nil end
 	local best, bd
-	for _, c in ipairs(f:GetChildren()) do
+	for _, c in ipairs(towerKids(f)) do
 		local p = instPos(c)
 		if p then
 			local d = hzDist(p, pos)
@@ -398,7 +423,7 @@ local function resolveByPos(pos, claimed, before)
 	local f = getTowerFolder()
 	if not f then return nil end
 	local best, bd
-	for _, c in ipairs(f:GetChildren()) do
+	for _, c in ipairs(towerKids(f)) do
 		local id = idFromInst(c)
 		if id ~= nil and not (claimed and claimed[id]) then
 			local p = instPos(c)
@@ -439,7 +464,7 @@ local function resolveId(res, before, pos, claimed)
 			if n then return idFromInst(n) end
 		end
 		task.wait(0.15)
-	until os.clock() - t0 > 1.5 or (not pos and not before)
+	until os.clock() - t0 > 4 or (not pos and not before)
 	return nil
 end
 
@@ -923,7 +948,8 @@ local function attempt(st, Reg)
 		if st.tname and rp and not instOk then
 			local ti = towerAtPos(rp)
 			local a, b = ti and baseName(ti.Name) or "", baseName(st.tname)
-			if ti and a ~= "" and b ~= "" and a ~= b and not a:find(b, 1, true) and not b:find(a, 1, true) then
+			local traited = a:find("enchant", 1, true) or b:find("enchant", 1, true) or a:find("glint", 1, true) or b:find("glint", 1, true)
+			if ti and not traited and a ~= "" and b ~= "" and a ~= b and not a:find(b, 1, true) and not b:find(a, 1, true) then
 				Log(("Tower #%d di posisi itu bernama '%s' (seharusnya '%s'), aksi dilewati"):format(st.ref, ti.Name, st.tname))
 				return "skip"
 			end
@@ -1731,7 +1757,7 @@ task.spawn(function()
 				local ids, skip = {}, {}
 				local f = getTowerFolder()
 				if f then
-					for _, c in ipairs(f:GetChildren()) do
+					for _, c in ipairs(towerKids(f)) do
 						if ownedByMe(c) ~= false then
 							local id = idFromInst(c)
 							if type(id) == "number" then
