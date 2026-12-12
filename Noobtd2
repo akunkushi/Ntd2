@@ -1,6 +1,6 @@
 --====================================================================
 -- TD MACRO (Record / Play) - untuk Delta Mobile - Private Server
--- VERSI SAAT INI: v1.13
+-- VERSI SAAT INI: v1.14
 --
 -- RIWAYAT VERSI
 -- v1.0  Record/Play, Save/Load/Delete, vote speed, auto skip, Play Again, minimize
@@ -17,8 +17,9 @@
 -- v1.11 Auto Ability tower (on/off + pengatur jeda)
 -- v1.12 Anti salah tower: belajar ID lebih ketat, verifikasi nama tower, tolak ID tebakan saat ada pemain lain, tombol Reset ID
 -- v1.13 Macro berdasarkan wave + cash (tidak menunggu waktu record); opsi "Ikuti waktu record"
+-- v1.14 Upgrade lebih andal saat bermain dengan pemain lain: tower diikat ke objeknya, alasan penolakan server dicatat & diklasifikasi
 --====================================================================
-local VERSION = "v1.13"
+local VERSION = "v1.14"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -347,6 +348,25 @@ local function discoverFolder(pos)
 		end
 	end
 end
+local function towerById(id)
+	local f = getTowerFolder()
+	if not f or id == nil then return nil end
+	for _, c in ipairs(f:GetChildren()) do
+		if idFromInst(c) == id then return c end
+	end
+end
+local function baseName(n) return (tostring(n):lower():gsub("[%d%s%p_]+", "")) end
+local function reasonKind(info)
+	local l = tostring(info):lower()
+	if l:find("max level", 1, true) or l:find("maxed", 1, true) or l:find("max upgrade", 1, true) then return "max" end
+	for _, w in ipairs({"cash", "money", "afford", "enough", "fund"}) do
+		if l:find(w, 1, true) then return "cash" end
+	end
+	for _, w in ipairs({"cooldown", "wait", "too fast", "slow", "busy", "try again"}) do
+		if l:find(w, 1, true) then return "busy" end
+	end
+	return "other"
+end
 local function towerAtPos(pos)
 	local f = getTowerFolder()
 	if not f then return nil end
@@ -373,12 +393,15 @@ local function resolveByPos(pos, claimed, before)
 			if p then
 				local d = hzDist(p, pos)
 				if ownedByMe(c) == false then d += 1000 end
-				if before and before[c] then d += 500 end
+				if before then
+					if before[c] then d += 500
+					elseif ownedByMe(c) ~= false then d = d * 0.3 end -- tower yang baru muncul diprioritaskan
+				end
 				if not bd or d < bd then best, bd = id, d end
 			end
 		end
 	end
-	if best ~= nil and bd < 3 then return best end
+	if best ~= nil and bd < 4 then return best end
 end
 local function resolveId(res, before, pos, claimed)
 	if Cfg.placeIdIndex and res then
@@ -745,7 +768,7 @@ local function attempt(st, Reg)
 		if not res then return "retry", err end
 		local j = judge(res)
 		if j == "unknown" then j = verifyUnknown("place", cb, before) end
-		if j ~= "ok" then return "retry", "ditolak server" end
+		if j ~= "ok" then return "retry", "ditolak server: " .. (res[1] ~= nil and fmtV(res[1]) or "tanpa respons") end
 		local pv = Vector3.new(p[1], p[2], p[3])
 		local id = resolveId(res, before, pv, Reg.claimed)
 		Reg.guess += 1
@@ -760,6 +783,7 @@ local function attempt(st, Reg)
 		Reg.claimed[id] = true
 		Reg.map[st.idx] = id
 		Reg.pos[st.idx] = pv
+		if Reg.trusted[st.idx] then Reg.inst[st.idx] = towerById(id) end -- ikat ke objek tower-nya
 		return "ok"
 	end
 	local id = st.raw
@@ -768,7 +792,21 @@ local function attempt(st, Reg)
 		if not id then Log(("Tower #%d tidak ada di match ini, step dilewati"):format(st.ref)) return "skip" end
 		-- koreksi ID lewat posisi tower (aman saat banyak pemain place bersamaan)
 		local rp = Reg.pos[st.ref]
-		if rp then
+		local instOk = false
+		local ri = Reg.inst[st.ref]
+		if ri and ri.Parent then
+			local live = idFromInst(ri)
+			if live ~= nil then
+				if live ~= id then
+					Log(("ID tower #%d dikoreksi %s → %s (lewat objek tower)"):format(st.ref, tostring(id), tostring(live)))
+					id = live
+					Reg.map[st.ref] = live
+				end
+				Reg.trusted[st.ref] = true
+				instOk = true
+			end
+		end
+		if rp and not instOk then
 			local fixed = resolveByPos(rp, nil, nil)
 			if fixed ~= nil then
 				if fixed ~= id then
@@ -788,9 +826,10 @@ local function attempt(st, Reg)
 			return "skip"
 		end
 		-- pastikan tower di posisi itu sama jenisnya dengan saat record
-		if st.tname and rp then
+		if st.tname and rp and not instOk then
 			local ti = towerAtPos(rp)
-			if ti and ti.Name ~= st.tname then
+			local a, b = ti and baseName(ti.Name) or "", baseName(st.tname)
+			if ti and a ~= "" and b ~= "" and a ~= b and not a:find(b, 1, true) and not b:find(a, 1, true) then
 				Log(("Tower #%d di posisi itu bernama '%s' (seharusnya '%s'), aksi dilewati"):format(st.ref, ti.Name, st.tname))
 				return "skip"
 			end
@@ -800,7 +839,9 @@ local function attempt(st, Reg)
 	if not res then return "retry", err end
 	local j = judge(res)
 	if j == "unknown" then j = verifyUnknown(st.act, cb) end
-	if j ~= "ok" then return "retry", "ditolak server" end
+	if j ~= "ok" then
+		return "retry", ("ditolak server (id %s): %s"):format(tostring(id), res[1] ~= nil and fmtV(res[1]) or "tanpa respons")
+	end
 	return "ok"
 end
 
@@ -819,7 +860,7 @@ local function waitGate(st, mid, tok)
 end
 
 local function execStep(st, Reg, mid, tok)
-	local tries, waiting, lastForce = 0, false, 0
+	local tries, extra, waiting, lastForce = 0, 0, false, 0
 	while active(mid, tok) do
 		local cash = getCash()
 		local short = st.cost and st.cost > 0 and cash and cash < st.cost
@@ -843,11 +884,27 @@ local function execStep(st, Reg, mid, tok)
 				return true
 			end
 			if not short then
-				tries += 1
-				if tries == 1 or tries % 10 == 0 then Log(("✖ gagal %s (%s) retry %d"):format(describe(st), tostring(info), tries)) end
-				if tries >= CFG.MaxRetry then
-					Log("Terlalu banyak gagal, step dilewati: " .. describe(st))
+				local kind = reasonKind(info)
+				if kind == "max" then
+					Log(("Level maksimal / tidak bisa upgrade lagi, step dilewati: %s (%s)"):format(describe(st), tostring(info)))
 					return true
+				end
+				if kind == "cash" or kind == "busy" then
+					extra += 1
+					if extra == 1 or extra % 20 == 0 then
+						Log(("⏳ %s menunggu (%s): %s"):format(describe(st), kind, tostring(info)))
+					end
+					if extra >= 400 then
+						Log("Menunggu terlalu lama, step dilewati: " .. describe(st))
+						return true
+					end
+				else
+					tries += 1
+					if tries == 1 or tries % 10 == 0 then Log(("✖ gagal %s (%s) retry %d"):format(describe(st), tostring(info), tries)) end
+					if tries >= CFG.MaxRetry then
+						Log(("Terlalu banyak gagal, step dilewati: %s | respons terakhir: %s"):format(describe(st), tostring(info)))
+						return true
+					end
 				end
 			end
 			task.wait(0.6)
@@ -857,7 +914,7 @@ local function execStep(st, Reg, mid, tok)
 end
 
 local function runMacro(mid, tok)
-	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}, trusted = {}, warned = {}}
+	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}, trusted = {}, warned = {}, inst = {}}
 	Play.reg = Reg
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
