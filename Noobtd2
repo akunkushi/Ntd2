@@ -38,7 +38,7 @@ local CFG = {
 ----------------------------------------------------------------------
 local alive = true
 local S = {clock = 0, wave = nil, waveStart = 0, speed = 1, speedTracked = 1, matchId = 0}
-local Rec = {on = false, steps = {}, idMap = {}, placed = 0}
+local Rec = {on = false, steps = {}, idMap = {}, placed = 0, claimed = {}}
 local Play = {running = false, token = 0}
 local Macro = {steps = {}}
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
@@ -185,7 +185,73 @@ local function idFromInst(i)
 	end
 	return tonumber(i.Name)
 end
-local function resolveId(res, before)
+local function hzDist(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Z - b.Z) ^ 2) end
+local function instPos(i)
+	if i:IsA("BasePart") then return i.Position end
+	local ok, cf = pcall(function() return i:GetPivot() end)
+	if ok and cf then return cf.Position end
+end
+-- true = milik kita, false = milik pemain lain, nil = tidak ada info pemilik
+local function ownedByMe(i)
+	for _, k in ipairs({"Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName", "OwnerName", "Placer"}) do
+		local a = i:GetAttribute(k)
+		if a == nil then
+			local v = i:FindFirstChild(k)
+			if v and v:IsA("ValueBase") then a = v.Value end
+		end
+		if a ~= nil then
+			return a == LP or tostring(a) == tostring(LP.UserId) or tostring(a) == LP.Name
+		end
+	end
+	return nil
+end
+local ATTR_ID = {"ID", "Id", "TowerId", "TowerID", "UID", "UniqueId"}
+local function hasIdField(i)
+	for _, k in ipairs(ATTR_ID) do
+		if i:GetAttribute(k) ~= nil then return true end
+		local v = i:FindFirstChild(k)
+		if v and v:IsA("ValueBase") then return true end
+	end
+	return false
+end
+-- jika folder tower tidak ketemu lewat nama, cari model ber-ID di dekat posisi place
+local lastDiscover = 0
+local function discoverFolder(pos)
+	if os.clock() - lastDiscover < 1 then return end
+	lastDiscover = os.clock()
+	local n = 0
+	for _, o in ipairs(workspace:GetDescendants()) do
+		n += 1
+		if n % 4000 == 0 then task.wait() end
+		if (o:IsA("Model") or o:IsA("BasePart")) and hasIdField(o) then
+			local p = instPos(o)
+			if p and hzDist(p, pos) < 3 and o.Parent and o.Parent ~= workspace then
+				towerFolder = o.Parent
+				return
+			end
+		end
+	end
+end
+-- cari ID tower terdekat dari posisi (abaikan milik pemain lain & yang sudah diklaim)
+local function resolveByPos(pos, claimed, before)
+	local f = getTowerFolder()
+	if not f then return nil end
+	local best, bd
+	for _, c in ipairs(f:GetChildren()) do
+		local id = idFromInst(c)
+		if id ~= nil and not (claimed and claimed[id]) then
+			local p = instPos(c)
+			if p then
+				local d = hzDist(p, pos)
+				if ownedByMe(c) == false then d += 1000 end
+				if before and before[c] then d += 500 end
+				if not bd or d < bd then best, bd = id, d end
+			end
+		end
+	end
+	if best ~= nil and bd < 3 then return best end
+end
+local function resolveId(res, before, pos, claimed)
 	local v = res and res[1]
 	if CFG.TrustPlaceResultAsId and type(v) == "number" then return v end
 	if type(v) == "table" then
@@ -193,13 +259,18 @@ local function resolveId(res, before)
 		if x then return x end
 	end
 	if typeof(v) == "Instance" then return idFromInst(v) end
-	if not before then return nil end
 	local t0 = os.clock()
 	repeat
-		local n = newTower(before)
-		if n then return idFromInst(n) end
-		task.wait(0.1)
-	until os.clock() - t0 > 0.8
+		if pos then
+			if not getTowerFolder() then discoverFolder(pos) end
+			local id = resolveByPos(pos, claimed, before)
+			if id ~= nil then return id end
+		elseif before then
+			local n = newTower(before)
+			if n then return idFromInst(n) end
+		end
+		task.wait(0.15)
+	until os.clock() - t0 > 1.5 or (not pos and not before)
 	return nil
 end
 
@@ -268,9 +339,40 @@ local function recPost(nm, args, res, pre)
 	task.spawn(function()
 		task.wait(0.5)
 		if nm == "PlaceTower" then
-			local id = resolveId(res, pre.snap) or st.idx
+			local pv = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
+			local id = resolveId(res, pre.snap, pv, Rec.claimed)
+			if id == nil then
+				Log("[REC] peringatan: ID tower #" .. st.idx .. " tidak terbaca, memakai tebakan")
+				id = st.idx
+			end
+			Rec.claimed[id] = true
 			Rec.idMap[id] = st.idx
 			st.rid = id
+		elseif not st.ref then
+			-- aksi pada tower yang ID-nya belum dikenal: cocokkan lewat posisi tower
+			local f = getTowerFolder()
+			if f then
+				for _, c in ipairs(f:GetChildren()) do
+					if idFromInst(c) == st.raw then
+						local p = instPos(c)
+						if p then
+							local bi, bdist
+							for _, ps in ipairs(Rec.steps) do
+								if ps.t == "place" then
+									local d = hzDist(p, Vector3.new(ps.pos[1], ps.pos[2], ps.pos[3]))
+									if not bdist or d < bdist then bi, bdist = ps.idx, d end
+								end
+							end
+							if bi and bdist < 3 then
+								st.ref = bi
+								Rec.idMap[st.raw] = bi
+								Log(("[REC] tower id %s dicocokkan ke #%d lewat posisi"):format(tostring(st.raw), bi))
+							end
+						end
+						break
+					end
+				end
+			end
 		end
 		local ca = getCash()
 		if (nm == "PlaceTower" or st.act == "Upgrade") and pre.cb and ca then
@@ -427,15 +529,32 @@ local function attempt(st, Reg)
 		local j = judge(res)
 		if j == "unknown" then j = verifyUnknown("place", cb, before) end
 		if j ~= "ok" then return "retry", "ditolak server" end
-		local id = resolveId(res, before)
+		local pv = Vector3.new(p[1], p[2], p[3])
+		local id = resolveId(res, before, pv, Reg.claimed)
 		Reg.guess += 1
-		Reg.map[st.idx] = id or Reg.guess
+		if id == nil then
+			Log(("ID tower #%d tidak terbaca, memakai tebakan %d"):format(st.idx, Reg.guess))
+			id = Reg.guess
+		end
+		Reg.claimed[id] = true
+		Reg.map[st.idx] = id
+		Reg.pos[st.idx] = pv
 		return "ok"
 	end
 	local id = st.raw
 	if st.ref then
 		id = Reg.map[st.ref]
 		if not id then Log(("Tower #%d tidak ada di match ini, step dilewati"):format(st.ref)) return "skip" end
+		-- koreksi ID lewat posisi tower (aman saat banyak pemain place bersamaan)
+		local rp = Reg.pos[st.ref]
+		if rp then
+			local fixed = resolveByPos(rp, nil, nil)
+			if fixed ~= nil and fixed ~= id then
+				Log(("ID tower #%d dikoreksi %s → %s"):format(st.ref, tostring(id), tostring(fixed)))
+				id = fixed
+				Reg.map[st.ref] = fixed
+			end
+		end
 	end
 	local res, err = invoke(R("TowerAction"), st.act, id, table.unpack(st.extra or {}))
 	if not res then return "retry", err end
@@ -498,7 +617,7 @@ local function execStep(st, Reg, mid, tok)
 end
 
 local function runMacro(mid, tok)
-	local Reg = {map = {}, guess = 0}
+	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}}
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
 		if not waitGate(st, mid, tok) then return false end
@@ -525,7 +644,7 @@ end
 local function recStart()
 	if not hookOk then Log("ERROR: executor tidak mendukung hook, Record tidak bisa dipakai") return end
 	if Play.running then playStop() end
-	Rec = {on = true, steps = {}, idMap = {}, placed = 0}
+	Rec = {on = true, steps = {}, idMap = {}, placed = 0, claimed = {}}
 	Log(("RECORD dimulai | Wave %s | Cash %s | (disarankan mulai di awal match)"):format(tostring(S.wave), cashStr()))
 	if setMini then setMini() end
 end
@@ -641,7 +760,7 @@ local function pollState()
 		if S.wave and w < S.wave then
 			S.matchId += 1
 			S.clock = 0
-			Rec.idMap = Rec.on and {} or Rec.idMap
+			if Rec.on then Rec.idMap = {} Rec.claimed = {} end
 			Log(("Match baru terdeteksi (wave %d → %d)"):format(S.wave, w))
 		end
 		S.wave = w
