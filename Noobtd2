@@ -42,7 +42,8 @@ local Rec = {on = false, steps = {}, idMap = {}, placed = 0}
 local Play = {running = false, token = 0}
 local Macro = {steps = {}}
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
-	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4}
+	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
+	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0}
 
 ----------------------------------------------------------------------
 -- LOG
@@ -1127,6 +1128,65 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------------
+-- AUTO SEND CASH (ke teman satu tim)
+----------------------------------------------------------------------
+local function sendTargets()
+	local ids = {}
+	for n in tostring(Cfg.sendTarget or ""):gmatch("%d+") do ids[#ids + 1] = tonumber(n) end
+	if #ids > 0 then return ids end
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LP and (LP.Team == nil or pl.Team == LP.Team) then ids[#ids + 1] = pl.UserId end
+	end
+	return ids
+end
+task.spawn(function()
+	local lastLog, warned = {}, false
+	local function logGap(key, msg, gap)
+		local now = os.clock()
+		if now - (lastLog[key] or -1e9) >= gap then
+			lastLog[key] = now
+			Log(msg)
+		end
+	end
+	while alive do
+		task.wait(math.clamp(tonumber(Cfg.sendInterval) or 5, 1, 600))
+		if Cfg.sendCash then
+			local amount = math.max(1, math.floor(tonumber(Cfg.sendAmount) or 1))
+			local reserve = math.max(0, tonumber(Cfg.sendReserve) or 0)
+			local ids = sendTargets()
+			if #ids == 0 then
+				logGap("none", "[SENDCASH] tidak ada pemain lain / target di server", 60)
+			else
+				local cash = getCash()
+				if cash == nil and not warned then
+					warned = true
+					Log("[SENDCASH] cash tidak terbaca, mengirim tanpa cek saldo")
+				end
+				for _, uid in ipairs(ids) do
+					if not (alive and Cfg.sendCash) then break end
+					local pl = Players:GetPlayerByUserId(uid)
+					local name = pl and pl.Name or tostring(uid)
+					if cash == nil or cash - amount >= reserve then
+						local res, err = invoke(R("SendCash"), uid, amount)
+						local j = res and judge(res) or "error"
+						task.wait(0.3)
+						if j == "fail" or j == "error" then
+							logGap("fail" .. uid, ("[SENDCASH] ✖ gagal kirim %d ke %s (%s)"):format(amount, name, tostring(err or "ditolak server")), 15)
+						else
+							if cash then cash -= amount end
+							Log(("[SENDCASH] ✔ %d → %s%s | Cash: %s"):format(amount, name, j == "unknown" and " (tanpa respons)" or "", cashStr()))
+						end
+					else
+						logGap("low", ("[SENDCASH] saldo kurang: %s < %d + sisa %d"):format(cash and tostring(math.floor(cash)) or "?", amount, reserve), 30)
+						break
+					end
+				end
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------------
 -- UI
 ----------------------------------------------------------------------
 loadSettings() -- muat config terakhir SEBELUM UI dibuat, supaya tombol langsung sesuai
@@ -1346,6 +1406,35 @@ delayBox.FocusLost:Connect(function()
 	saveSettings()
 	Log("Jeda auto collect diatur: " .. v .. " detik")
 end)
+toggle(pa, "Auto Send Cash", Cfg.sendCash, function(v) Cfg.sendCash = v saveSettings() end)
+local function labelFor(text)
+	mk("TextLabel", {Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = text, TextColor3 = Color3.fromRGB(170, 170, 180), Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left}, pa)
+end
+local function inputBox(key, isNumber, lo, hi, ph)
+	local box = mk("TextBox", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = PANEL, Text = tostring(Cfg[key] or ""), PlaceholderText = ph or "", TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false}, pa)
+	corner(box)
+	box.FocusLost:Connect(function()
+		if isNumber then
+			local v = tonumber((box.Text:gsub(",", ".")))
+			if not v then box.Text = tostring(Cfg[key]) return end
+			v = math.clamp(v, lo, hi)
+			Cfg[key] = v
+			box.Text = tostring(v)
+		else
+			Cfg[key] = box.Text
+		end
+		saveSettings()
+		Log(("Send Cash: %s = %s"):format(key, tostring(Cfg[key])))
+	end)
+end
+labelFor("Send Cash: target UserId (kosong = semua teman tim, pisah koma)")
+inputBox("sendTarget", false, nil, nil, "10967287711")
+labelFor("Send Cash: jumlah per kirim")
+inputBox("sendAmount", true, 1, 1e9, "100")
+labelFor("Send Cash: jeda kirim (detik, 1 - 600)")
+inputBox("sendInterval", true, 1, 600, "5")
+labelFor("Send Cash: sisakan minimal cash")
+inputBox("sendReserve", true, 0, 1e9, "0")
 button(pa, "Scan Drop (diagnosa)", PANEL, function() dumpScan() showWin() selectTab("Log") end)
 
 -- PAGE: Log
