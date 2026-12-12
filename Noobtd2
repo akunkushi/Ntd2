@@ -1,6 +1,6 @@
 --====================================================================
 -- TD MACRO (Record / Play) - untuk Delta Mobile - Private Server
--- VERSI SAAT INI: v1.14
+-- VERSI SAAT INI: v1.15
 --
 -- RIWAYAT VERSI
 -- v1.0  Record/Play, Save/Load/Delete, vote speed, auto skip, Play Again, minimize
@@ -18,8 +18,9 @@
 -- v1.12 Anti salah tower: belajar ID lebih ketat, verifikasi nama tower, tolak ID tebakan saat ada pemain lain, tombol Reset ID
 -- v1.13 Macro berdasarkan wave + cash (tidak menunggu waktu record); opsi "Ikuti waktu record"
 -- v1.14 Upgrade lebih andal saat bermain dengan pemain lain: tower diikat ke objeknya, alasan penolakan server dicatat & diklasifikasi
+-- v1.15 ID tower dipelajari otomatis dari upgrade/target MANUAL (cukup 2 tower berbeda), tanpa perlu Record ulang
 --====================================================================
-local VERSION = "v1.14"
+local VERSION = "v1.15"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -178,6 +179,7 @@ end
 -- tower folder (untuk deteksi ID tower baru)
 local towerFolder
 local function getTowerFolder()
+	if Cfg.towerFolderName == "@workspace" then return workspace end
 	if towerFolder and towerFolder.Parent then return towerFolder end
 	if Cfg.towerFolderName then
 		local lf = workspace:FindFirstChild(Cfg.towerFolderName, true)
@@ -202,18 +204,28 @@ local function newTower(before)
 		if not before[c] then return c end
 	end
 end
+local function readKey(o, lk, depth)
+	local v
+	if lk.kind == "attr" then
+		v = o:GetAttribute(lk.key)
+	elseif lk.kind == "value" then
+		local c = o:FindFirstChild(lk.key)
+		if c and c:IsA("ValueBase") then v = c.Value end
+	elseif lk.kind == "name" then
+		v = o.Name:match("%d+$")
+	end
+	if v ~= nil then return v end
+	if depth and depth > 0 and lk.kind ~= "name" then
+		for _, c in ipairs(o:GetChildren()) do
+			local x = readKey(c, lk, depth - 1)
+			if x ~= nil then return x end
+		end
+	end
+end
 local function idFromInst(i)
 	local lk = Cfg.towerIdKey
 	if lk then
-		local v
-		if lk.kind == "attr" then
-			v = i:GetAttribute(lk.key)
-		elseif lk.kind == "value" then
-			local c = i:FindFirstChild(lk.key)
-			if c and c:IsA("ValueBase") then v = c.Value end
-		elseif lk.kind == "name" then
-			v = tonumber(i.Name) and i.Name or nil
-		end
+		local v = readKey(i, lk, lk.depth or 0)
 		if v ~= nil then return tonumber(v) or v end
 	end
 	for _, k in ipairs({"ID", "Id", "TowerId", "TowerID", "UID", "UniqueId"}) do
@@ -539,7 +551,88 @@ local function learnBinding(raw)
 	return nil
 end
 
+local idObs, idLearning = {}, false
+-- belajar dari aksi MANUAL (upgrade/target/ability): cari di mana ID itu tersimpan pada objek tower
+local function observeId(raw)
+	if Cfg.towerIdKey or idLearning then return end
+	idLearning = true
+	local cands = {}
+	local function add(kind, key, holder)
+		local id = kind .. ":" .. tostring(key or "")
+		local c = cands[id]
+		if not c then c = {kind = kind, key = key, holders = {}} cands[id] = c end
+		if #c.holders < 6 then c.holders[#c.holders + 1] = holder end
+	end
+	local n = 0
+	for _, o in ipairs(workspace:GetDescendants()) do
+		n += 1
+		if n % 2500 == 0 then task.wait() end
+		local okA, attrs = pcall(function() return o:GetAttributes() end)
+		if okA then
+			for k, v in pairs(attrs) do
+				if numEq(v, raw) then add("attr", k, o) end
+			end
+		end
+		if o:IsA("ValueBase") and o.Parent then
+			local okV, val = pcall(function() return o.Value end)
+			if okV and numEq(val, raw) then add("value", o.Name, o.Parent) end
+		end
+		if (o:IsA("Model") or o:IsA("BasePart")) and numEq(o.Name:match("%d+$"), raw) then add("name", "", o) end
+	end
+	idObs[#idObs + 1] = {raw = raw, cands = cands}
+	if #idObs > 4 then table.remove(idObs, 1) end
+	local distinct, nd = {}, 0
+	for _, ob in ipairs(idObs) do
+		if not distinct[tostring(ob.raw)] then distinct[tostring(ob.raw)] = true nd += 1 end
+	end
+	local list = {}
+	for id, c in pairs(idObs[#idObs].cands) do
+		local ok = true
+		for _, ob in ipairs(idObs) do
+			if not ob.cands[id] then ok = false break end
+		end
+		if ok then list[#list + 1] = c end
+	end
+	table.sort(list, function(a, b)
+		local ia, ib = (a.kind ~= "name" and isIdName(a.key)) and 0 or 1, (b.kind ~= "name" and isIdName(b.key)) and 0 or 1
+		if ia ~= ib then return ia < ib end
+		return (a.kind .. tostring(a.key)) < (b.kind .. tostring(b.key))
+	end)
+	local pick
+	if nd >= 2 and #list > 0 then
+		pick = list[1]
+	elseif nd == 1 then
+		local idl = {}
+		for _, c in ipairs(list) do
+			if c.kind ~= "name" and isIdName(c.key) then idl[#idl + 1] = c end
+		end
+		if #idl == 1 then pick = idl[1] end
+	end
+	if pick then
+		local h = pick.holders[1]
+		local root, depth = h, 0
+		if pick.kind ~= "name" then
+			while root.Parent and root.Parent ~= workspace and not root.Parent:IsA("Folder") do
+				root = root.Parent
+				depth += 1
+			end
+		end
+		local container = root.Parent
+		Cfg.towerIdKey = {kind = pick.kind, key = pick.key, depth = depth}
+		Cfg.towerFolderName = (container == nil or container == workspace) and "@workspace" or container.Name
+		towerFolder = nil
+		saveSettings()
+		Log(("[LEARN] ✔ ID tower dibaca dari %s '%s' (contoh: %s). Tersimpan permanen."):format(pick.kind, tostring(pick.key ~= "" and pick.key or "nama"), h:GetFullName()))
+	elseif nd < 2 then
+		Log(("[LEARN] pengamatan 1 (id=%s). Upgrade/Target tower LAIN secara manual sekali lagi agar ID bisa dipastikan."):format(tostring(raw)))
+	else
+		Log(("[LEARN] belum ada tempat penyimpanan ID yang konsisten (pengamatan %d). Coba lagi dengan tower lain."):format(nd))
+	end
+	idLearning = false
+end
+
 local function resetLearnedIds()
+	idObs = {}
 	Cfg.towerIdKey, Cfg.placeIdIndex, Cfg.placeIdKey, Cfg.towerFolderName = nil, nil, nil, nil
 	towerFolder = nil
 	Cfg.idLearnRev = 2
@@ -671,6 +764,7 @@ local function handle(old, method, self, ...)
 		local a1, a2 = ...
 		if type(a2) == "number" and (a1 == "Ability" or a1 == "Upgrade" or a1 == "Target" or a1 == "Sell") then
 			knownIds[a2] = (a1 ~= "Sell") or nil
+			if a1 ~= "Sell" and Cfg.towerIdKey == nil and not idLearning then task.spawn(observeId, a2) end
 		end
 	end
 	if busy[co] or not Rec.on or typeof(self) ~= "Instance" or (checkcaller and checkcaller()) then
@@ -821,7 +915,7 @@ local function attempt(st, Reg)
 		if not Reg.trusted[st.ref] and #Players:GetPlayers() > 1 then
 			if not Reg.warned[st.ref] then
 				Reg.warned[st.ref] = true
-				Log(("Tower #%d: ID tidak terbaca & ada pemain lain → aksi dilewati demi keamanan (tekan 'Reset ID Tower', Record ulang, upgrade 1 tower)"):format(st.ref))
+				Log(("Tower #%d: ID tidak terbaca & ada pemain lain → aksi dilewati demi keamanan. Upgrade 2 tower BERBEDA secara manual agar ID dipelajari (lihat Log [LEARN])"):format(st.ref))
 			end
 			return "skip"
 		end
