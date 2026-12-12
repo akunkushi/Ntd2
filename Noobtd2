@@ -1,6 +1,22 @@
 --====================================================================
 -- TD MACRO (Record / Play) - untuk Delta Mobile - Private Server
+-- VERSI SAAT INI: v1.11
+--
+-- RIWAYAT VERSI
+-- v1.0  Record/Play, Save/Load/Delete, vote speed, auto skip, Play Again, minimize
+-- v1.1  Setting dipisah per akun (Delta ori & clone tidak bentrok)
+-- v1.2  Config dipulihkan sebelum UI dibuat (tombol sesuai kondisi terakhir)
+-- v1.3  Perbaikan hook Record (hook ganda) + mode [SPY]
+-- v1.4  Auto collect Material/Gingerbread/Coin (berbasis nama)
+-- v1.5  Auto collect: deteksi lebih luas, belajar dari collect manual, Scan Drop
+-- v1.6  Pengatur jeda auto collect
+-- v1.7  Auto collect berjalan mendatangi drop (pathfinding)
+-- v1.8  Auto Send Cash
+-- v1.9  ID tower dicocokkan lewat posisi (2 akun dalam 1 lobby)
+-- v1.10 ID tower dipelajari otomatis saat Record + log [DEBUG]
+-- v1.11 Auto Ability tower (on/off + pengatur jeda)
 --====================================================================
+local VERSION = "v1.11"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -25,6 +41,7 @@ local CFG = {
 	WaveNames = {"Wave", "CurrentWave", "WaveNumber"},
 	SpeedNames = {"GameSpeed", "Speed", "SpeedMultiplier"},
 	DropContainers = {}, -- override manual, contoh: collectCoin = function() return workspace.Coins end
+	AbilitySuccessGap = 5, -- jeda minimal sebelum mencoba ability tower yang sama setelah berhasil
 	MaxWalkDistance = 300, -- drop lebih jauh dari ini (studs) diabaikan
 	FireOnArrive = true,   -- setelah sampai, kirim juga remote collect (jika drop masih ada)
 	CoinExtra = 2,       -- elemen ke-2 untuk CoinCollect {id, extra} jika tidak bisa dipelajari
@@ -44,6 +61,7 @@ local Macro = {steps = {}}
 local saveSettings -- forward declaration
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
 	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
+	autoAbility = false, abilityInterval = 1,
 	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0}
 
 ----------------------------------------------------------------------
@@ -580,6 +598,7 @@ local function watchFor(name)
 end
 watchFor("MaterialCollect") watchFor("GingerbreadCollect") watchFor("CoinCollect")
 
+local knownIds = {} -- ID tower yang terlihat dipakai game (untuk auto ability)
 local busy = setmetatable({}, {__mode = "k"})
 local spySeen = {}
 local function spy(kind, nm, args)
@@ -594,6 +613,12 @@ end
 
 local function handle(old, method, self, ...)
 	local co = coroutine.running()
+	if typeof(self) == "Instance" and self.Name == "TowerAction" and not (checkcaller and checkcaller()) then
+		local a1, a2 = ...
+		if type(a2) == "number" and (a1 == "Ability" or a1 == "Upgrade" or a1 == "Target" or a1 == "Sell") then
+			knownIds[a2] = (a1 ~= "Sell") or nil
+		end
+	end
 	if busy[co] or not Rec.on or typeof(self) ~= "Instance" or (checkcaller and checkcaller()) then
 		return old(self, ...)
 	end
@@ -780,6 +805,7 @@ end
 
 local function runMacro(mid, tok)
 	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}}
+	Play.reg = Reg
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
 		if not waitGate(st, mid, tok) then return false end
@@ -1470,6 +1496,75 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------------
+-- AUTO ABILITY (aktifkan ability semua tower yang siap)
+----------------------------------------------------------------------
+local function abilityReady(c)
+	local r = c:GetAttribute("AbilityReady")
+	if r ~= nil then return r == true end
+	for _, k in ipairs({"AbilityCooldown", "AbilityCD", "AbilityTimer"}) do
+		local v = c:GetAttribute(k)
+		if type(v) == "number" and v > 0 then return false end
+	end
+	return true
+end
+task.spawn(function()
+	local st, lastMatch, logged = {}, S.matchId, {}
+	while alive do
+		task.wait(math.clamp(tonumber(Cfg.abilityInterval) or 1, 0.3, 30))
+		if S.matchId ~= lastMatch then
+			lastMatch = S.matchId
+			st, logged = {}, {}
+			knownIds = {}
+		end
+		if Cfg.autoAbility then
+			local rem = R("TowerAction")
+			if rem then
+				local ids, skip = {}, {}
+				local f = getTowerFolder()
+				if f then
+					for _, c in ipairs(f:GetChildren()) do
+						if ownedByMe(c) ~= false then
+							local id = idFromInst(c)
+							if type(id) == "number" then
+								if abilityReady(c) then ids[id] = true else skip[id] = true end
+							end
+						end
+					end
+				end
+				if Play.reg then for _, id in pairs(Play.reg.map) do ids[id] = true end end
+				for id in pairs(Rec.idMap) do ids[id] = true end
+				for id in pairs(knownIds) do ids[id] = true end
+				local now = os.clock()
+				for id in pairs(ids) do
+					if not (alive and Cfg.autoAbility) then break end
+					local s2 = st[id]
+					if not s2 then s2 = {next = 0, fails = 0} st[id] = s2 end
+					if not skip[id] and now >= s2.next then
+						local res = invoke(rem, "Ability", id)
+						local j = res and judge(res) or "fail"
+						if j == "ok" then
+							s2.fails = 0
+							s2.next = os.clock() + CFG.AbilitySuccessGap
+							Log(("[ABILITY] ✔ tower id %s diaktifkan | Wave %s | Cash: %s"):format(tostring(id), tostring(S.wave), cashStr()))
+						elseif j == "unknown" then
+							s2.next = os.clock() + 4
+							if not logged[id] then
+								logged[id] = true
+								Log(("[ABILITY] tower id %s dikirim (tanpa respons server)"):format(tostring(id)))
+							end
+						else
+							s2.fails += 1
+							s2.next = os.clock() + math.min(2 * 1.5 ^ s2.fails, 30)
+						end
+						task.wait(0.05)
+					end
+				end
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------------
 -- UI
 ----------------------------------------------------------------------
 loadSettings() -- muat config terakhir SEBELUM UI dibuat, supaya tombol langsung sesuai
@@ -1495,7 +1590,7 @@ local win = mk("Frame", {Size = UDim2.new(0, 300, 0, 360), Position = UDim2.new(
 corner(win, 8)
 local title = mk("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = ACCENT, BorderSizePixel = 0}, win)
 corner(title, 8)
-mk("TextLabel", {Size = UDim2.new(1, -40, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = "TD Macro - " .. LP.Name, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left}, title)
+mk("TextLabel", {Size = UDim2.new(1, -40, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = "TD Macro " .. VERSION .. " - " .. LP.Name, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left}, title)
 local minBtn = mk("TextButton", {Size = UDim2.new(0, 30, 0, 24), Position = UDim2.new(1, -34, 0, 3), BackgroundColor3 = Color3.fromRGB(60, 70, 190), Text = "–", TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 16}, title)
 corner(minBtn, 5)
 local status = mk("TextLabel", {Size = UDim2.new(1, -12, 0, 20), Position = UDim2.new(0, 6, 0, 33), BackgroundTransparency = 1, Text = "...", TextColor3 = Color3.fromRGB(180, 220, 255), Font = Enum.Font.Code, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left}, win)
@@ -1707,7 +1802,7 @@ local function inputBox(key, isNumber, lo, hi, ph)
 			Cfg[key] = box.Text
 		end
 		saveSettings()
-		Log(("Send Cash: %s = %s"):format(key, tostring(Cfg[key])))
+		Log(("Setting %s = %s"):format(key, tostring(Cfg[key])))
 	end)
 end
 labelFor("Send Cash: target UserId (kosong = semua teman tim, pisah koma)")
@@ -1718,6 +1813,9 @@ labelFor("Send Cash: jeda kirim (detik, 1 - 600)")
 inputBox("sendInterval", true, 1, 600, "5")
 labelFor("Send Cash: sisakan minimal cash")
 inputBox("sendReserve", true, 0, 1e9, "0")
+toggle(pa, "Auto Ability Tower", Cfg.autoAbility, function(v) Cfg.autoAbility = v saveSettings() end)
+labelFor("Ability: jeda pengecekan (detik, 0.3 - 30)")
+inputBox("abilityInterval", true, 0.3, 30, "1")
 button(pa, "Scan Drop (diagnosa)", PANEL, function() dumpScan() showWin() selectTab("Log") end)
 
 -- PAGE: Log
@@ -1762,7 +1860,7 @@ Log(("Config dipulihkan: Speed=%s | AutoSkip=%s (stop: %s) | AutoPlayAgain=%s | 
 Log(("Auto collect: Material=%s | Gingerbread=%s | Coin=%s"):format(Cfg.collectMat and "ON" or "OFF", Cfg.collectGB and "ON" or "OFF", Cfg.collectCoin and "ON" or "OFF"))
 installHook()
 refreshList()
-Log(("Akun: %s (%d) | Macro terpilih: %s"):format(LP.Name, LP.UserId, tostring(Cfg.selected)))
+Log(("TD Macro %s | Akun: %s (%d) | Macro terpilih: %s"):format(VERSION, LP.Name, LP.UserId, tostring(Cfg.selected)))
 Log("TD Macro dimuat. Hook remote: " .. (hookOk and ("OK (" .. hookInfo .. ")") or "TIDAK TERSEDIA") .. " | File system: " .. (hasFS and "OK" or "tidak ada"))
 if not Remotes then Log("PERINGATAN: ReplicatedStorage.Remotes tidak ditemukan") end
 showMini() -- auto minimize saat pertama execute
