@@ -1,6 +1,6 @@
 --====================================================================
 -- TD MACRO (Record / Play) - untuk Delta Mobile - Private Server
--- VERSI SAAT INI: v1.11
+-- VERSI SAAT INI: v1.13
 --
 -- RIWAYAT VERSI
 -- v1.0  Record/Play, Save/Load/Delete, vote speed, auto skip, Play Again, minimize
@@ -15,8 +15,10 @@
 -- v1.9  ID tower dicocokkan lewat posisi (2 akun dalam 1 lobby)
 -- v1.10 ID tower dipelajari otomatis saat Record + log [DEBUG]
 -- v1.11 Auto Ability tower (on/off + pengatur jeda)
+-- v1.12 Anti salah tower: belajar ID lebih ketat, verifikasi nama tower, tolak ID tebakan saat ada pemain lain, tombol Reset ID
+-- v1.13 Macro berdasarkan wave + cash (tidak menunggu waktu record); opsi "Ikuti waktu record"
 --====================================================================
-local VERSION = "v1.11"
+local VERSION = "v1.13"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -61,7 +63,7 @@ local Macro = {steps = {}}
 local saveSettings -- forward declaration
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
 	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
-	autoAbility = false, abilityInterval = 1,
+	autoAbility = false, abilityInterval = 1, idLearnRev = 0, followTime = false,
 	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0}
 
 ----------------------------------------------------------------------
@@ -209,7 +211,7 @@ local function idFromInst(i)
 			local c = i:FindFirstChild(lk.key)
 			if c and c:IsA("ValueBase") then v = c.Value end
 		elseif lk.kind == "name" then
-			v = i.Name:match("%d+$")
+			v = tonumber(i.Name) and i.Name or nil
 		end
 		if v ~= nil then return tonumber(v) or v end
 	end
@@ -345,6 +347,20 @@ local function discoverFolder(pos)
 		end
 	end
 end
+local function towerAtPos(pos)
+	local f = getTowerFolder()
+	if not f then return nil end
+	local best, bd
+	for _, c in ipairs(f:GetChildren()) do
+		local p = instPos(c)
+		if p then
+			local d = hzDist(p, pos)
+			if ownedByMe(c) == false then d += 1000 end
+			if not bd or d < bd then best, bd = c, d end
+		end
+	end
+	if best and bd < 3 then return best end
+end
 -- cari ID tower terdekat dari posisi (abaikan milik pemain lain & yang sudah diklaim)
 local function resolveByPos(pos, claimed, before)
 	local f = getTowerFolder()
@@ -420,6 +436,11 @@ local function R(name) return Remotes and Remotes:FindFirstChild(name) end
 ----------------------------------------------------------------------
 -- RECORD (hook remote, hanya PlaceTower & TowerAction yang berhasil)
 ----------------------------------------------------------------------
+-- nama field yang wajar untuk ID (hindari salah cocok dengan Level, Cost, dll)
+local function isIdName(k)
+	local l = tostring(k):lower()
+	return l == "id" or l:sub(1, 2) == "id" or l:sub(-2) == "id" or l:find("uid", 1, true) ~= nil or l:find("index", 1, true) ~= nil
+end
 local function numEq(a, b) return a ~= nil and b ~= nil and tostring(a) == tostring(b) end
 -- belajar dari aksi pengguna: cari tahu dari mana ID tower (raw) bisa dibaca
 local function learnBinding(raw)
@@ -469,14 +490,14 @@ local function learnBinding(raw)
 				if bd and bd < 4 then
 					local how
 					for k, v in pairs(o:GetAttributes()) do
-						if numEq(v, raw) then how = {kind = "attr", key = k} break end
+						if isIdName(k) and numEq(v, raw) then how = {kind = "attr", key = k} break end
 					end
 					if not how then
 						for _, c in ipairs(o:GetChildren()) do
-							if c:IsA("ValueBase") and numEq(c.Value, raw) then how = {kind = "value", key = c.Name} break end
+							if c:IsA("ValueBase") and isIdName(c.Name) and numEq(c.Value, raw) then how = {kind = "value", key = c.Name} break end
 						end
 					end
-					if not how and numEq(o.Name:match("%d+$"), raw) then how = {kind = "name"} end
+					if not how and o.Name == tostring(raw) then how = {kind = "name"} end
 					if how then
 						Cfg.towerIdKey = how
 						if o.Parent and o.Parent ~= workspace then
@@ -493,6 +514,14 @@ local function learnBinding(raw)
 	end
 	Log(("[LEARN] gagal menemukan sumber ID tower (id=%s). Lihat baris [DEBUG] di atas."):format(tostring(raw)))
 	return nil
+end
+
+local function resetLearnedIds()
+	Cfg.towerIdKey, Cfg.placeIdIndex, Cfg.placeIdKey, Cfg.towerFolderName = nil, nil, nil, nil
+	towerFolder = nil
+	Cfg.idLearnRev = 2
+	saveSettings()
+	Log("[LEARN] hasil belajar ID tower direset. Record ulang dan upgrade 1 tower agar dipelajari lagi.")
 end
 
 local function recPre(nm)
@@ -543,6 +572,8 @@ local function recPost(nm, args, res, pre)
 				Rec.idMap[id] = st.idx
 				st.rid = id
 			end
+			local ti = towerAtPos(pv)
+			if ti then st.tname = ti.Name end
 		elseif not st.ref then
 			-- aksi pada tower yang ID-nya belum dikenal: pelajari sumber ID-nya
 			local ref = learnBinding(st.raw)
@@ -719,9 +750,12 @@ local function attempt(st, Reg)
 		local id = resolveId(res, before, pv, Reg.claimed)
 		Reg.guess += 1
 		if id == nil then
-			Log(("ID tower #%d tidak terbaca, memakai tebakan %d"):format(st.idx, Reg.guess))
+			Log(("ID tower #%d tidak terbaca, memakai tebakan %d (hanya dipakai jika tidak ada pemain lain)"):format(st.idx, Reg.guess))
 			task.spawn(dumpPlace, res, pv, os.clock())
 			id = Reg.guess
+			Reg.trusted[st.idx] = false
+		else
+			Reg.trusted[st.idx] = true
 		end
 		Reg.claimed[id] = true
 		Reg.map[st.idx] = id
@@ -736,10 +770,29 @@ local function attempt(st, Reg)
 		local rp = Reg.pos[st.ref]
 		if rp then
 			local fixed = resolveByPos(rp, nil, nil)
-			if fixed ~= nil and fixed ~= id then
-				Log(("ID tower #%d dikoreksi %s → %s"):format(st.ref, tostring(id), tostring(fixed)))
-				id = fixed
-				Reg.map[st.ref] = fixed
+			if fixed ~= nil then
+				if fixed ~= id then
+					Log(("ID tower #%d dikoreksi %s → %s"):format(st.ref, tostring(id), tostring(fixed)))
+					id = fixed
+					Reg.map[st.ref] = fixed
+				end
+				Reg.trusted[st.ref] = true
+			end
+		end
+		-- ID tebakan terlalu berisiko kalau ada pemain lain (bisa mengenai tower yang salah)
+		if not Reg.trusted[st.ref] and #Players:GetPlayers() > 1 then
+			if not Reg.warned[st.ref] then
+				Reg.warned[st.ref] = true
+				Log(("Tower #%d: ID tidak terbaca & ada pemain lain → aksi dilewati demi keamanan (tekan 'Reset ID Tower', Record ulang, upgrade 1 tower)"):format(st.ref))
+			end
+			return "skip"
+		end
+		-- pastikan tower di posisi itu sama jenisnya dengan saat record
+		if st.tname and rp then
+			local ti = towerAtPos(rp)
+			if ti and ti.Name ~= st.tname then
+				Log(("Tower #%d di posisi itu bernama '%s' (seharusnya '%s'), aksi dilewati"):format(st.ref, ti.Name, st.tname))
+				return "skip"
 			end
 		end
 	end
@@ -756,8 +809,8 @@ local function waitGate(st, mid, tok)
 		local w = S.wave
 		if w then
 			if w > st.wave then return true end
-			if w == st.wave and (S.clock - S.waveStart) >= st.wt then return true end
-		elseif S.clock >= (st.ct or 0) then
+			if w == st.wave and (not Cfg.followTime or (S.clock - S.waveStart) >= st.wt) then return true end
+		elseif not Cfg.followTime or S.clock >= (st.ct or 0) then
 			return true
 		end
 		task.wait(0.1)
@@ -804,7 +857,7 @@ local function execStep(st, Reg, mid, tok)
 end
 
 local function runMacro(mid, tok)
-	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}}
+	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}, trusted = {}, warned = {}}
 	Play.reg = Reg
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
@@ -899,6 +952,11 @@ local function loadSettings()
 	if ok and type(data) == "table" then
 		for k, v in pairs(data) do
 			if Cfg[k] ~= nil or k == "selected" or k == "towerIdKey" or k == "placeIdIndex" or k == "placeIdKey" or k == "towerFolderName" then Cfg[k] = v end
+		end
+		-- hasil belajar ID dari versi lama bisa salah (mis. cocok dengan 'Level'), buang sekali
+		if (Cfg.idLearnRev or 0) < 2 then
+			Cfg.towerIdKey, Cfg.placeIdIndex, Cfg.placeIdKey, Cfg.towerFolderName = nil, nil, nil, nil
+			Cfg.idLearnRev = 2
 		end
 	end
 end
@@ -1531,7 +1589,11 @@ task.spawn(function()
 						end
 					end
 				end
-				if Play.reg then for _, id in pairs(Play.reg.map) do ids[id] = true end end
+				if Play.reg then
+					for idx, id in pairs(Play.reg.map) do
+						if Play.reg.trusted[idx] then ids[id] = true end
+					end
+				end
 				for id in pairs(Rec.idMap) do ids[id] = true end
 				for id in pairs(knownIds) do ids[id] = true end
 				local now = os.clock()
@@ -1719,6 +1781,11 @@ local function refreshList()
 	end
 end
 local setAutoJoin = toggle(pm, "Auto Play saat Rejoin", Cfg.autoPlayJoin, function(v) Cfg.autoPlayJoin = v saveSettings() end)
+toggle(pm, "Ikuti waktu record", Cfg.followTime, function(v)
+	Cfg.followTime = v
+	saveSettings()
+	Log("Mode macro: " .. (v and "wave + waktu record + cash" or "wave + cash saja"))
+end)
 
 recBtn.MouseButton1Click:Connect(function()
 	if Rec.on then
@@ -1816,6 +1883,7 @@ inputBox("sendReserve", true, 0, 1e9, "0")
 toggle(pa, "Auto Ability Tower", Cfg.autoAbility, function(v) Cfg.autoAbility = v saveSettings() end)
 labelFor("Ability: jeda pengecekan (detik, 0.3 - 30)")
 inputBox("abilityInterval", true, 0.3, 30, "1")
+button(pa, "Reset ID Tower (belajar ulang)", PANEL, function() resetLearnedIds() end)
 button(pa, "Scan Drop (diagnosa)", PANEL, function() dumpScan() showWin() selectTab("Log") end)
 
 -- PAGE: Log
