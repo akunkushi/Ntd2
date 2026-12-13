@@ -24,8 +24,10 @@
 -- v1.18 Acak posisi tower (jarak maks) & jeda acak antar step (min-max), semua bisa diedit lewat UI tab Macro
 -- v1.19 Karakter otomatis berjalan mendekati tower (place/upgrade/sell) saat macro Play, on/off + jarak berhenti di UI
 -- v1.20 Acak = tower saling TUKAR posisi dari hasil record (urutan step tetap); tower Market tidak ditukar, hanya digeser sedikit (posJitter)
+-- v1.21 Daftar tower tanpa tukar bisa diedit di UI (nama / #nomor step), cek nama dari record + nama tower asli, log [ACAK] menampilkan siapa yang ditukar/tetap
+-- v1.22 Tower lain tidak boleh menempati posisi Market: posisi dekat Market (FixedClearance) dikeluarkan dari tukar-menukar
 --====================================================================
-local VERSION = "v1.20"
+local VERSION = "v1.22"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -45,7 +47,7 @@ local CFG = {
 	Folder = "TDMacro",
 	-- Setting dipisah per akun (UserId) supaya Delta ori & clone tidak saling menimpa
 	SettingsFile = "TDMacro_settings_" .. tostring(LP.UserId) .. ".json",
-	NoSwapTowers = {"market"}, -- tower yang TIDAK ditukar posisinya (cocok sebagian nama, huruf kecil)
+	FixedClearance = 4, -- tower lain yang posisi recordnya lebih dekat dari ini ke Market (stud) tidak ikut ditukar
 	MaxRetry = 40,            -- maksimal retry jika gagal BUKAN karena cash
 	CashNames = {"Cash", "Money", "Coins", "Gold"},
 	WaveNames = {"Wave", "CurrentWave", "WaveNumber"},
@@ -74,14 +76,28 @@ local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = fal
 	autoAbility = false, abilityInterval = 1, idLearnRev = 0, followTime = false,
 	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0,
 	randomize = false, posJitter = 1, jitterRev = 0, delayMin = 0.6, delayMax = 1.0,
-	walkToTower = false, walkNear = 12}
+	walkToTower = false, walkNear = 12, noSwap = "market"}
 
 -- helper acak (posisi & jeda)
 local function rnd(a, b) return a + math.random() * (b - a) end
-local function isFixedTower(name)
-	local n = tostring(name):lower()
-	for _, k in ipairs(CFG.NoSwapTowers) do
-		if n:find(k, 1, true) then return true end
+local function normName(x) return (tostring(x or ""):lower():gsub("[%s%p_]+", "")) end
+-- step place ini TIDAK boleh ditukar? (cocok nama tower dari record, nama tower asli, atau #nomor step)
+local function isFixedTower(st)
+	local nm = st.tower
+	if type(nm) == "table" then
+		local ok, js = pcall(function() return HttpService:JSONEncode(nm) end)
+		nm = ok and js or ""
+	end
+	local a, b = normName(nm), normName(st.tname)
+	for tok in tostring(Cfg.noSwap or ""):gmatch("[^,]+") do
+		tok = tok:gsub("^%s+", ""):gsub("%s+$", "")
+		local num = tok:match("^#(%d+)$")
+		if num then
+			if st.idx == tonumber(num) then return true end
+		else
+			local k = normName(tok)
+			if k ~= "" and (a:find(k, 1, true) or b:find(k, 1, true)) then return true end
+		end
 	end
 	return false
 end
@@ -1120,11 +1136,32 @@ local function runMacro(mid, tok)
 	-- tukar posisi antar tower (kecuali Market), urutan step tidak berubah
 	Reg.assign = {}
 	if Cfg.randomize then
-		local idxs, slots = {}, {}
+		local idxs, slots, fixedL, swapL, stayL, fixedPos = {}, {}, {}, {}, {}, {}
 		for _, st in ipairs(Macro.steps) do
-			if st.t == "place" and not isFixedTower(st.tower) then
-				idxs[#idxs + 1] = st.idx
-				slots[#slots + 1] = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
+			if st.t == "place" and isFixedTower(st) then
+				fixedPos[#fixedPos + 1] = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
+			end
+		end
+		for _, st in ipairs(Macro.steps) do
+			if st.t == "place" then
+				local label = ("#%d %s"):format(st.idx, tostring(st.tname or st.tower))
+				local sp = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
+				if isFixedTower(st) then
+					fixedL[#fixedL + 1] = label
+				else
+					local near = false
+					for _, fp in ipairs(fixedPos) do
+						if hzDist(sp, fp) < CFG.FixedClearance then near = true break end
+					end
+					if near then
+						Reg.assign[st.idx] = sp -- tetap di posisi recordnya sendiri
+						stayL[#stayL + 1] = label
+					else
+						idxs[#idxs + 1] = st.idx
+						slots[#slots + 1] = sp
+						swapL[#swapL + 1] = label
+					end
+				end
 			end
 		end
 		for i = #slots, 2, -1 do
@@ -1132,20 +1169,9 @@ local function runMacro(mid, tok)
 			slots[i], slots[j] = slots[j], slots[i]
 		end
 		for k, idx in ipairs(idxs) do Reg.assign[idx] = slots[k] end
-		if #idxs > 1 then
-			local t = {}
-			for k, idx in ipairs(idxs) do
-				for _, st in ipairs(Macro.steps) do
-					if st.t == "place" and st.idx == idx then t[#t + 1] = ("#%d→posisi #%d"):format(idx, (function()
-						for _, s2 in ipairs(Macro.steps) do
-							if s2.t == "place" and s2.pos[1] == slots[k].X and s2.pos[3] == slots[k].Z then return s2.idx end
-						end
-						return 0
-					end)()) end
-				end
-			end
-			Log("[ACAK] tukar posisi: " .. table.concat(t, ", "))
-		end
+		Log("[ACAK] TIDAK ditukar (geser ±" .. tostring(Cfg.posJitter) .. "): " .. (#fixedL > 0 and table.concat(fixedL, ", ") or "(tidak ada - cek kotak 'Tower tanpa tukar')"))
+		Log("[ACAK] ditukar: " .. (#swapL > 0 and table.concat(swapL, ", ") or "(tidak ada)"))
+		if #stayL > 0 then Log("[ACAK] tetap di tempat (dekat Market): " .. table.concat(stayL, ", ")) end
 	end
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
@@ -2124,6 +2150,16 @@ pmLabel("Acak: jeda minimum (detik, 0 - 30)")
 pmNumber("delayMin", 0, 30, "0.6")
 pmLabel("Acak: jeda maksimum (detik, 0 - 30)")
 pmNumber("delayMax", 0, 30, "1.0")
+pmLabel("Tower tanpa tukar (nama / #nomor step, pisah koma)")
+do
+	local box = mk("TextBox", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = PANEL, Text = tostring(Cfg.noSwap or ""), PlaceholderText = "market,#3", TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false}, pm)
+	corner(box)
+	box.FocusLost:Connect(function()
+		Cfg.noSwap = box.Text
+		saveSettings()
+		Log("Tower tanpa tukar: " .. tostring(Cfg.noSwap))
+	end)
+end
 toggle(pm, "Jalan ke tower saat Play", Cfg.walkToTower, function(v)
 	Cfg.walkToTower = v
 	saveSettings()
