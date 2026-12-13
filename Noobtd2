@@ -1,6 +1,6 @@
 --====================================================================
 -- TD MACRO (Record / Play) - untuk Delta Mobile - Private Server
--- VERSI SAAT INI: v1.17
+-- VERSI SAAT INI: v1.18
 --
 -- RIWAYAT VERSI
 -- v1.0  Record/Play, Save/Load/Delete, vote speed, auto skip, Play Again, minimize
@@ -21,8 +21,9 @@
 -- v1.15 ID tower dipelajari otomatis dari upgrade/target MANUAL (cukup 2 tower berbeda), tanpa perlu Record ulang
 -- v1.16 Folder tower dicari rekursif (mis. Workspace.Game.Actors.Towers) & ID dibaca dari akhiran nama tower (Nama.3)
 -- v1.17 Tower ber-enchant/trait (EnchantGlint_*) tidak lagi dilewati karena beda nama; pencarian tower sampai sub-model; tunggu spawn lebih lama
+-- v1.18 Acak posisi tower (jarak maks) & jeda acak antar step (min-max), semua bisa diedit lewat UI tab Macro
 --====================================================================
-local VERSION = "v1.17"
+local VERSION = "v1.18"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -68,7 +69,16 @@ local saveSettings -- forward declaration
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
 	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
 	autoAbility = false, abilityInterval = 1, idLearnRev = 0, followTime = false,
-	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0}
+	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0,
+	randomize = false, posJitter = 0.1, delayMin = 0.6, delayMax = 1.0}
+
+-- helper acak (posisi & jeda)
+local function rnd(a, b) return a + math.random() * (b - a) end
+local function jitterOffset()
+	local j = math.max(0, tonumber(Cfg.posJitter) or 0.1)
+	local ang, r = rnd(0, math.pi * 2), j * math.sqrt(math.random())
+	return math.cos(ang) * r, math.sin(ang) * r -- selalu <= posJitter stud dari posisi record
+end
 
 ----------------------------------------------------------------------
 -- LOG
@@ -883,12 +893,15 @@ local function attempt(st, Reg)
 	if st.t == "place" then
 		local before = snap()
 		local p = st.pos
-		local res, err = invoke(R("PlaceTower"), st.tower, Vector3.new(p[1], p[2], p[3]))
+		-- posisi acak (hanya X/Z) jika fitur acak aktif
+		local jx, jz = 0, 0
+		if Cfg.randomize then jx, jz = jitterOffset() end
+		local pv = Vector3.new(p[1] + jx, p[2], p[3] + jz)
+		local res, err = invoke(R("PlaceTower"), st.tower, pv)
 		if not res then return "retry", err end
 		local j = judge(res)
 		if j == "unknown" then j = verifyUnknown("place", cb, before) end
 		if j ~= "ok" then return "retry", "ditolak server: " .. (res[1] ~= nil and fmtV(res[1]) or "tanpa respons") end
-		local pv = Vector3.new(p[1], p[2], p[3])
 		local id = resolveId(res, before, pv, Reg.claimed)
 		Reg.guess += 1
 		if id == nil then
@@ -1039,6 +1052,12 @@ local function runMacro(mid, tok)
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
 		if not waitGate(st, mid, tok) then return false end
+		-- jeda acak antar step (setelah syarat wave/cash terpenuhi)
+		if Cfg.randomize and i > 1 then
+			local a, b = tonumber(Cfg.delayMin) or 0.6, tonumber(Cfg.delayMax) or 1.0
+			task.wait(rnd(math.min(a, b), math.max(a, b)))
+			if not active(mid, tok) then return false end
+		end
 		Log(("Step %d/%d: %s"):format(i, #Macro.steps, describe(st)))
 		if execStep(st, Reg, mid, tok) == nil then return false end
 	end
@@ -1963,6 +1982,45 @@ toggle(pm, "Ikuti waktu record", Cfg.followTime, function(v)
 	saveSettings()
 	Log("Mode macro: " .. (v and "wave + waktu record + cash" or "wave + cash saja"))
 end)
+toggle(pm, "Acak posisi & jeda", Cfg.randomize, function(v)
+	Cfg.randomize = v
+	saveSettings()
+	Log(("Acak: %s (posisi ±%s stud, jeda %s-%s detik)"):format(v and "ON" or "OFF", tostring(Cfg.posJitter), tostring(Cfg.delayMin), tostring(Cfg.delayMax)))
+end)
+
+-- kotak angka yang bisa diedit (untuk pengaturan acak)
+local function pmLabel(text)
+	mk("TextLabel", {Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = text, TextColor3 = Color3.fromRGB(170, 170, 180), Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left}, pm)
+end
+local numBoxes = {}
+local function pmNumber(key, lo, hi, ph)
+	local box = mk("TextBox", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = PANEL, Text = tostring(Cfg[key]), PlaceholderText = ph or "", TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false}, pm)
+	corner(box)
+	numBoxes[key] = box
+	box.FocusLost:Connect(function()
+		local v = tonumber((box.Text:gsub(",", ".")))
+		if not v then box.Text = tostring(Cfg[key]) return end
+		v = math.clamp(v, lo, hi)
+		Cfg[key] = v
+		box.Text = tostring(v)
+		-- jaga agar jeda min tidak melebihi jeda max
+		if key == "delayMin" and Cfg.delayMin > Cfg.delayMax then
+			Cfg.delayMax = Cfg.delayMin
+			if numBoxes.delayMax then numBoxes.delayMax.Text = tostring(Cfg.delayMax) end
+		elseif key == "delayMax" and Cfg.delayMax < Cfg.delayMin then
+			Cfg.delayMin = Cfg.delayMax
+			if numBoxes.delayMin then numBoxes.delayMin.Text = tostring(Cfg.delayMin) end
+		end
+		saveSettings()
+		Log(("Setting %s = %s"):format(key, tostring(Cfg[key])))
+	end)
+end
+pmLabel("Acak: jarak posisi maks (stud, 0 - 5)")
+pmNumber("posJitter", 0, 5, "0.1")
+pmLabel("Acak: jeda minimum (detik, 0 - 30)")
+pmNumber("delayMin", 0, 30, "0.6")
+pmLabel("Acak: jeda maksimum (detik, 0 - 30)")
+pmNumber("delayMax", 0, 30, "1.0")
 
 recBtn.MouseButton1Click:Connect(function()
 	if Rec.on then
