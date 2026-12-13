@@ -22,8 +22,9 @@
 -- v1.16 Folder tower dicari rekursif (mis. Workspace.Game.Actors.Towers) & ID dibaca dari akhiran nama tower (Nama.3)
 -- v1.17 Tower ber-enchant/trait (EnchantGlint_*) tidak lagi dilewati karena beda nama; pencarian tower sampai sub-model; tunggu spawn lebih lama
 -- v1.18 Acak posisi tower (jarak maks) & jeda acak antar step (min-max), semua bisa diedit lewat UI tab Macro
+-- v1.19 Karakter otomatis berjalan mendekati tower (place/upgrade/sell) saat macro Play, on/off + jarak berhenti di UI
 --====================================================================
-local VERSION = "v1.18"
+local VERSION = "v1.19"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -70,7 +71,8 @@ local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = fal
 	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
 	autoAbility = false, abilityInterval = 1, idLearnRev = 0, followTime = false,
 	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0,
-	randomize = false, posJitter = 0.1, delayMin = 0.6, delayMax = 1.0}
+	randomize = false, posJitter = 0.1, delayMin = 0.6, delayMax = 1.0,
+	walkToTower = false, walkNear = 12}
 
 -- helper acak (posisi & jeda)
 local function rnd(a, b) return a + math.random() * (b - a) end
@@ -992,8 +994,58 @@ local function waitGate(st, mid, tok)
 	return false
 end
 
+local function walkToStep(st, Reg, mid, tok)
+	local pos
+	if st.t == "place" then
+		local p = st.pos
+		pos = Vector3.new(p[1], p[2], p[3])
+	elseif st.ref then
+		pos = Reg.pos[st.ref]
+		local ri = Reg.inst[st.ref]
+		if ri and ri.Parent then pos = instPos(ri) or pos end
+	end
+	if not pos then return end
+	local near = math.clamp(tonumber(Cfg.walkNear) or 12, 3, 100)
+	local function parts()
+		local ch = LP.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if hum and hrp and hum.Health > 0 then return hum, hrp end
+	end
+	local hum, hrp = parts()
+	if not hum or hzDist(hrp.Position, pos) <= near then return end
+	Log(("[WALK] berjalan mendekati tower (%.0f studs) untuk %s"):format(hzDist(hrp.Position, pos), describe(st)))
+	local wps
+	pcall(function()
+		local path = game:GetService("PathfindingService"):CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true})
+		path:ComputeAsync(hrp.Position, pos)
+		if path.Status == Enum.PathStatus.Success then wps = path:GetWaypoints() end
+	end)
+	if not wps or #wps == 0 then wps = {{Position = pos, Action = Enum.PathWaypointAction.Walk}} end
+	local t0 = os.clock()
+	for i, wp in ipairs(wps) do
+		if not (i == 1 and #wps > 1) then
+			if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+			hum:MoveTo(wp.Position)
+			local wt = os.clock()
+			while active(mid, tok) and Cfg.walkToTower do
+				local h2, r2 = parts()
+				if not h2 then return end
+				if hzDist(r2.Position, pos) <= near then return end
+				if hzDist(r2.Position, wp.Position) < 3.5 then break end
+				local el = os.clock() - wt
+				if el > 2.5 then h2:MoveTo(wp.Position) h2.Jump = true end
+				if el > 4 or os.clock() - t0 > 20 then break end
+				task.wait(0.1)
+			end
+			if not (active(mid, tok) and Cfg.walkToTower) or os.clock() - t0 > 20 then return end
+		end
+	end
+end
+
 local function execStep(st, Reg, mid, tok)
 	local tries, extra, waiting, lastForce = 0, 0, false, 0
+	if Cfg.walkToTower then pcall(walkToStep, st, Reg, mid, tok) end
 	while active(mid, tok) do
 		local cash = getCash()
 		local short = st.cost and st.cost > 0 and cash and cash < st.cost
@@ -2021,6 +2073,13 @@ pmLabel("Acak: jeda minimum (detik, 0 - 30)")
 pmNumber("delayMin", 0, 30, "0.6")
 pmLabel("Acak: jeda maksimum (detik, 0 - 30)")
 pmNumber("delayMax", 0, 30, "1.0")
+toggle(pm, "Jalan ke tower saat Play", Cfg.walkToTower, function(v)
+	Cfg.walkToTower = v
+	saveSettings()
+	Log(("Jalan ke tower: %s (berhenti di jarak %s stud)"):format(v and "ON" or "OFF", tostring(Cfg.walkNear)))
+end)
+pmLabel("Jalan: berhenti saat jarak ke tower (stud, 3 - 100)")
+pmNumber("walkNear", 3, 100, "12")
 
 recBtn.MouseButton1Click:Connect(function()
 	if Rec.on then
