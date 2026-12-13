@@ -27,8 +27,9 @@
 -- v1.21 Daftar tower tanpa tukar bisa diedit di UI (nama / #nomor step), cek nama dari record + nama tower asli, log [ACAK] menampilkan siapa yang ditukar/tetap
 -- v1.22 Tower lain tidak boleh menempati posisi Market: posisi dekat Market (FixedClearance) dikeluarkan dari tukar-menukar
 -- v1.23 Market saling tukar posisi hanya dengan Market lain (tidak pernah dengan tower biasa), tetap digeser sedikit (posJitter)
+-- v1.24 Perlindungan area Market (FixedClearance) dihapus
 --====================================================================
-local VERSION = "v1.23"
+local VERSION = "v1.24"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -48,7 +49,6 @@ local CFG = {
 	Folder = "TDMacro",
 	-- Setting dipisah per akun (UserId) supaya Delta ori & clone tidak saling menimpa
 	SettingsFile = "TDMacro_settings_" .. tostring(LP.UserId) .. ".json",
-	FixedClearance = 4, -- tower lain yang posisi recordnya lebih dekat dari ini ke Market (stud) tidak ikut ditukar
 	MaxRetry = 40,            -- maksimal retry jika gagal BUKAN karena cash
 	CashNames = {"Cash", "Money", "Coins", "Gold"},
 	WaveNames = {"Wave", "CurrentWave", "WaveNumber"},
@@ -1141,13 +1141,8 @@ local function runMacro(mid, tok)
 	-- tukar posisi antar tower (kecuali Market), urutan step tidak berubah
 	Reg.assign, Reg.jit = {}, {}
 	if Cfg.randomize then
-		local idxs, slots, fixedL, swapL, stayL, fixedPos = {}, {}, {}, {}, {}, {}
+		local idxs, slots, fixedL, swapL = {}, {}, {}, {}
 		local fidxs, fslots = {}, {}
-		for _, st in ipairs(Macro.steps) do
-			if st.t == "place" and isFixedTower(st) then
-				fixedPos[#fixedPos + 1] = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
-			end
-		end
 		for _, st in ipairs(Macro.steps) do
 			if st.t == "place" then
 				local label = ("#%d %s"):format(st.idx, tostring(st.tname or st.tower))
@@ -1157,18 +1152,9 @@ local function runMacro(mid, tok)
 					fidxs[#fidxs + 1] = st.idx
 					fslots[#fslots + 1] = sp
 				else
-					local near = false
-					for _, fp in ipairs(fixedPos) do
-						if hzDist(sp, fp) < CFG.FixedClearance then near = true break end
-					end
-					if near then
-						Reg.assign[st.idx] = sp -- tetap di posisi recordnya sendiri
-						stayL[#stayL + 1] = label
-					else
-						idxs[#idxs + 1] = st.idx
-						slots[#slots + 1] = sp
-						swapL[#swapL + 1] = label
-					end
+					idxs[#idxs + 1] = st.idx
+					slots[#slots + 1] = sp
+					swapL[#swapL + 1] = label
 				end
 			end
 		end
@@ -1188,7 +1174,6 @@ local function runMacro(mid, tok)
 		end
 		Log("[ACAK] Market (tukar antar Market saja, geser ±" .. tostring(Cfg.posJitter) .. "): " .. (#fixedL > 0 and table.concat(fixedL, ", ") or "(tidak ada - cek kotak 'Tower tanpa tukar')"))
 		Log("[ACAK] ditukar: " .. (#swapL > 0 and table.concat(swapL, ", ") or "(tidak ada)"))
-		if #stayL > 0 then Log("[ACAK] tetap di tempat (dekat Market): " .. table.concat(stayL, ", ")) end
 	end
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
