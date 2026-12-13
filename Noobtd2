@@ -23,8 +23,9 @@
 -- v1.17 Tower ber-enchant/trait (EnchantGlint_*) tidak lagi dilewati karena beda nama; pencarian tower sampai sub-model; tunggu spawn lebih lama
 -- v1.18 Acak posisi tower (jarak maks) & jeda acak antar step (min-max), semua bisa diedit lewat UI tab Macro
 -- v1.19 Karakter otomatis berjalan mendekati tower (place/upgrade/sell) saat macro Play, on/off + jarak berhenti di UI
+-- v1.20 Acak = tower saling TUKAR posisi dari hasil record (urutan step tetap); tower Market tidak ditukar, hanya digeser sedikit (posJitter)
 --====================================================================
-local VERSION = "v1.19"
+local VERSION = "v1.20"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -44,6 +45,7 @@ local CFG = {
 	Folder = "TDMacro",
 	-- Setting dipisah per akun (UserId) supaya Delta ori & clone tidak saling menimpa
 	SettingsFile = "TDMacro_settings_" .. tostring(LP.UserId) .. ".json",
+	NoSwapTowers = {"market"}, -- tower yang TIDAK ditukar posisinya (cocok sebagian nama, huruf kecil)
 	MaxRetry = 40,            -- maksimal retry jika gagal BUKAN karena cash
 	CashNames = {"Cash", "Money", "Coins", "Gold"},
 	WaveNames = {"Wave", "CurrentWave", "WaveNumber"},
@@ -71,11 +73,18 @@ local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = fal
 	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
 	autoAbility = false, abilityInterval = 1, idLearnRev = 0, followTime = false,
 	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0,
-	randomize = false, posJitter = 0.1, delayMin = 0.6, delayMax = 1.0,
+	randomize = false, posJitter = 1, jitterRev = 0, delayMin = 0.6, delayMax = 1.0,
 	walkToTower = false, walkNear = 12}
 
 -- helper acak (posisi & jeda)
 local function rnd(a, b) return a + math.random() * (b - a) end
+local function isFixedTower(name)
+	local n = tostring(name):lower()
+	for _, k in ipairs(CFG.NoSwapTowers) do
+		if n:find(k, 1, true) then return true end
+	end
+	return false
+end
 local function jitterOffset()
 	local j = math.max(0, tonumber(Cfg.posJitter) or 0.1)
 	local ang, r = rnd(0, math.pi * 2), j * math.sqrt(math.random())
@@ -896,9 +905,16 @@ local function attempt(st, Reg)
 		local before = snap()
 		local p = st.pos
 		-- posisi acak (hanya X/Z) jika fitur acak aktif
-		local jx, jz = 0, 0
-		if Cfg.randomize then jx, jz = jitterOffset() end
-		local pv = Vector3.new(p[1] + jx, p[2], p[3] + jz)
+		local pv
+		local slot = Reg.assign and Reg.assign[st.idx]
+		if slot then
+			pv = slot -- posisi hasil tukar (tower biasa)
+		elseif Cfg.randomize then
+			local jx, jz = jitterOffset() -- Market: geser sedikit saja
+			pv = Vector3.new(p[1] + jx, p[2], p[3] + jz)
+		else
+			pv = Vector3.new(p[1], p[2], p[3])
+		end
 		local res, err = invoke(R("PlaceTower"), st.tower, pv)
 		if not res then return "retry", err end
 		local j = judge(res)
@@ -998,7 +1014,7 @@ local function walkToStep(st, Reg, mid, tok)
 	local pos
 	if st.t == "place" then
 		local p = st.pos
-		pos = Vector3.new(p[1], p[2], p[3])
+		pos = (Reg.assign and Reg.assign[st.idx]) or Vector3.new(p[1], p[2], p[3])
 	elseif st.ref then
 		pos = Reg.pos[st.ref]
 		local ri = Reg.inst[st.ref]
@@ -1101,6 +1117,36 @@ end
 local function runMacro(mid, tok)
 	local Reg = {map = {}, guess = 0, claimed = {}, pos = {}, trusted = {}, warned = {}, inst = {}}
 	Play.reg = Reg
+	-- tukar posisi antar tower (kecuali Market), urutan step tidak berubah
+	Reg.assign = {}
+	if Cfg.randomize then
+		local idxs, slots = {}, {}
+		for _, st in ipairs(Macro.steps) do
+			if st.t == "place" and not isFixedTower(st.tower) then
+				idxs[#idxs + 1] = st.idx
+				slots[#slots + 1] = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
+			end
+		end
+		for i = #slots, 2, -1 do
+			local j = math.random(1, i)
+			slots[i], slots[j] = slots[j], slots[i]
+		end
+		for k, idx in ipairs(idxs) do Reg.assign[idx] = slots[k] end
+		if #idxs > 1 then
+			local t = {}
+			for k, idx in ipairs(idxs) do
+				for _, st in ipairs(Macro.steps) do
+					if st.t == "place" and st.idx == idx then t[#t + 1] = ("#%d→posisi #%d"):format(idx, (function()
+						for _, s2 in ipairs(Macro.steps) do
+							if s2.t == "place" and s2.pos[1] == slots[k].X and s2.pos[3] == slots[k].Z then return s2.idx end
+						end
+						return 0
+					end)()) end
+				end
+			end
+			Log("[ACAK] tukar posisi: " .. table.concat(t, ", "))
+		end
+	end
 	for i, st in ipairs(Macro.steps) do
 		if not active(mid, tok) then return false end
 		if not waitGate(st, mid, tok) then return false end
@@ -1205,6 +1251,11 @@ local function loadSettings()
 		if (Cfg.idLearnRev or 0) < 2 then
 			Cfg.towerIdKey, Cfg.placeIdIndex, Cfg.placeIdKey, Cfg.towerFolderName = nil, nil, nil, nil
 			Cfg.idLearnRev = 2
+		end
+		-- posJitter kini hanya untuk Market; default baru 1 stud
+		if (Cfg.jitterRev or 0) < 1 then
+			Cfg.posJitter = 1
+			Cfg.jitterRev = 1
 		end
 	end
 end
@@ -2034,10 +2085,10 @@ toggle(pm, "Ikuti waktu record", Cfg.followTime, function(v)
 	saveSettings()
 	Log("Mode macro: " .. (v and "wave + waktu record + cash" or "wave + cash saja"))
 end)
-toggle(pm, "Acak posisi & jeda", Cfg.randomize, function(v)
+toggle(pm, "Acak tukar posisi & jeda", Cfg.randomize, function(v)
 	Cfg.randomize = v
 	saveSettings()
-	Log(("Acak: %s (posisi ±%s stud, jeda %s-%s detik)"):format(v and "ON" or "OFF", tostring(Cfg.posJitter), tostring(Cfg.delayMin), tostring(Cfg.delayMax)))
+	Log(("Acak: %s (tukar posisi tower, Market geser ±%s stud, jeda %s-%s detik)"):format(v and "ON" or "OFF", tostring(Cfg.posJitter), tostring(Cfg.delayMin), tostring(Cfg.delayMax)))
 end)
 
 -- kotak angka yang bisa diedit (untuk pengaturan acak)
@@ -2067,7 +2118,7 @@ local function pmNumber(key, lo, hi, ph)
 		Log(("Setting %s = %s"):format(key, tostring(Cfg[key])))
 	end)
 end
-pmLabel("Acak: jarak posisi maks (stud, 0 - 5)")
+pmLabel("Market: geser posisi maks (stud, 0 - 5)")
 pmNumber("posJitter", 0, 5, "0.1")
 pmLabel("Acak: jeda minimum (detik, 0 - 30)")
 pmNumber("delayMin", 0, 30, "0.6")
