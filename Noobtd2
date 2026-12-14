@@ -28,8 +28,10 @@
 -- v1.22 Tower lain tidak boleh menempati posisi Market: posisi dekat Market (FixedClearance) dikeluarkan dari tukar-menukar
 -- v1.23 Market saling tukar posisi hanya dengan Market lain (tidak pernah dengan tower biasa), tetap digeser sedikit (posJitter)
 -- v1.24 Perlindungan area Market (FixedClearance) dihapus
+-- v1.27 Berhenti otomatis saat ada pemain lain masuk di tengah match, karakter melompat-lompat mendatangi pemain itu (on/off + daftar abaikan + tombol Lanjutkan)
+-- v1.28 Saat berhenti karena pemain masuk, SEMUA panggilan remote & hook ikut mati (seolah skrip tidak di-execute); hanya pengejaran pemain yang aktif
 --====================================================================
-local VERSION = "v1.24"
+local VERSION = "v1.28"
 local env = (getgenv and getgenv()) or _G
 if env.__TDMACRO then pcall(env.__TDMACRO.destroy) end
 
@@ -71,13 +73,14 @@ local S = {clock = 0, wave = nil, waveStart = 0, speed = 1, speedTracked = 1, ma
 local Rec = {on = false, steps = {}, idMap = {}, placed = 0, claimed = {}, resv = {}}
 local Play = {running = false, token = 0}
 local Macro = {steps = {}}
+local Halt = {on = false, target = nil} -- berhenti sementara (bukan disimpan ke setting)
 local saveSettings -- forward declaration
 local Cfg = {selected = nil, autoPlayJoin = false, speedMode = 0, autoSkip = false, skipStop = "", autoReplay = false,
 	collectMat = false, collectGB = false, collectCoin = false, collectDelay = 0.4,
 	autoAbility = false, abilityInterval = 1, idLearnRev = 0, followTime = false,
 	sendCash = false, sendTarget = "", sendAmount = 100, sendInterval = 5, sendReserve = 0,
 	randomize = false, posJitter = 1, jitterRev = 0, delayMin = 0.6, delayMax = 1.0,
-	walkToTower = false, walkNear = 12, noSwap = "market"}
+	walkToTower = false, walkNear = 12, noSwap = "market", stopOnJoin = false, joinIgnore = ""}
 
 -- helper acak (posisi & jeda)
 local function rnd(a, b) return a + math.random() * (b - a) end
@@ -523,6 +526,7 @@ local function judge(res)
 	return "ok"
 end
 local function invoke(rem, ...)
+	if Halt.on then return nil, "skrip berhenti" end
 	if not rem then return nil, "remote tidak ada" end
 	local args = table.pack(...)
 	local r = table.pack(pcall(function() return rem:InvokeServer(table.unpack(args, 1, args.n)) end))
@@ -822,6 +826,7 @@ local function spy(kind, nm, args)
 end
 
 local function handle(old, method, self, ...)
+	if Halt.on then return old(self, ...) end -- berhenti: lewatkan apa adanya, tanpa mengamati/merekam
 	local co = coroutine.running()
 	if typeof(self) == "Instance" and self.Name == "TowerAction" and not (checkcaller and checkcaller()) then
 		local a1, a2 = ...
@@ -865,7 +870,7 @@ local function installHook()
 			old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
 				local m = getnamecallmethod()
 				if m == "InvokeServer" then return handle(old, m, self, ...) end
-				if m == "FireServer" and typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
+				if m == "FireServer" and not Halt.on and typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
 					local nm = self.Name
 					local w = collectWatch[nm]
 					if w or Rec.on then
@@ -893,7 +898,7 @@ local function installHook()
 			oldF = hookfunction(Instance.new("RemoteEvent").FireServer, newcclosure(function(self, ...)
 				if typeof(self) == "Instance" and not (checkcaller and checkcaller()) then
 					local w = collectWatch[self.Name]
-					if w then pcall(w, table.pack(...)) end
+					if w and not Halt.on then pcall(w, table.pack(...)) end
 				end
 				return oldF(self, ...)
 			end))
@@ -1191,6 +1196,7 @@ local function runMacro(mid, tok)
 end
 
 local setMini -- forward
+local haltUi -- forward
 local function playStop()
 	if Play.running then Log("PLAY dihentikan") end
 	Play.running = false
@@ -1213,6 +1219,7 @@ local function recStart()
 end
 local function playStart()
 	if Play.running then return end
+	if Halt.on then Log("Skrip sedang BERHENTI karena ada pemain masuk. Tekan 'Lanjutkan skrip' di tab Macro dulu.") return end
 	if #Macro.steps == 0 then Log("Belum ada macro. Record atau Load dulu.") return end
 	if Rec.on then recStop() end
 	Play.running = true
@@ -1365,7 +1372,7 @@ task.spawn(function() -- speed vote
 	local lastKey, lastTry = nil, 0
 	while alive do
 		task.wait(1)
-		local target = Cfg.speedMode
+		local target = Halt.on and 0 or Cfg.speedMode
 		if target > 0 then
 			local cur = readSpeed()
 			local need = false
@@ -1387,7 +1394,7 @@ end)
 task.spawn(function() -- auto skip wave
 	while alive do
 		task.wait(2)
-		if Cfg.autoSkip then
+		if Cfg.autoSkip and not Halt.on then
 			local w = S.wave
 			if w == nil or not skipStopSet()[w] then
 				invoke(R("SkipVote"), "Vote", true)
@@ -1418,7 +1425,7 @@ task.spawn(function() -- auto play again
 	local last = 0
 	while alive do
 		task.wait(2)
-		if Cfg.autoReplay and os.clock() - last > 6 then
+		if Cfg.autoReplay and not Halt.on and os.clock() - last > 6 then
 			local ok, vis = pcall(endScreenVisible)
 			if ok and vis then
 				last = os.clock()
@@ -1661,8 +1668,9 @@ local function posOf(inst)
 	local ok, cf = pcall(function() return inst:GetPivot() end)
 	if ok and cf then return cf.Position end
 end
-local function anyCollectOn() return Cfg.collectMat or Cfg.collectGB or Cfg.collectCoin end
+local function anyCollectOn() return not Halt.on and (Cfg.collectMat or Cfg.collectGB or Cfg.collectCoin) end
 local function fireDrop(def, id, d)
+	if Halt.on then return nil end
 	local rem = R(def.remote)
 	if not rem or id == nil then return nil end
 	local arg = id
@@ -1731,7 +1739,7 @@ task.spawn(function()
 		local _, hrp = getChar()
 		local cands, seenInst = {}, {}
 		for _, def in ipairs(COLLECT) do
-			if Cfg[def.key] then
+			if Cfg[def.key] and not Halt.on then
 				local ok, drops = pcall(findDrops, def)
 				if not ok then drops = {} end
 				if not wasOn[def.key] or now - (lastDeep[def.key] or 0) > 30 then
@@ -1844,7 +1852,7 @@ task.spawn(function()
 	end
 	while alive do
 		task.wait(math.clamp(tonumber(Cfg.sendInterval) or 5, 1, 600))
-		if Cfg.sendCash then
+		if Cfg.sendCash and not Halt.on then
 			local amount = math.max(1, math.floor(tonumber(Cfg.sendAmount) or 1))
 			local reserve = math.max(0, tonumber(Cfg.sendReserve) or 0)
 			local ids = sendTargets()
@@ -1857,7 +1865,7 @@ task.spawn(function()
 					Log("[SENDCASH] cash tidak terbaca, mengirim tanpa cek saldo")
 				end
 				for _, uid in ipairs(ids) do
-					if not (alive and Cfg.sendCash) then break end
+					if not (alive and Cfg.sendCash and not Halt.on) then break end
 					local pl = Players:GetPlayerByUserId(uid)
 					local name = pl and pl.Name or tostring(uid)
 					if cash == nil or cash - amount >= reserve then
@@ -1873,6 +1881,52 @@ task.spawn(function()
 					else
 						logGap("low", ("[SENDCASH] saldo kurang: %s < %d + sisa %d"):format(cash and tostring(math.floor(cash)) or "?", amount, reserve), 30)
 						break
+					end
+				end
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------------
+-- BERHENTI & KEJAR PEMAIN YANG MASUK DI TENGAH MATCH
+----------------------------------------------------------------------
+local function joinIgnored(pl)
+	for tok in tostring(Cfg.joinIgnore or ""):gmatch("[^,]+") do
+		tok = tok:gsub("^%s+", ""):gsub("%s+$", "")
+		local l = tok:lower()
+		if l ~= "" and (l == pl.Name:lower() or l == pl.DisplayName:lower() or tok == tostring(pl.UserId)) then return true end
+	end
+	return false
+end
+local joinConn = Players.PlayerAdded:Connect(function(pl)
+	if not (alive and Cfg.stopOnJoin) then return end
+	if pl == LP or joinIgnored(pl) then return end
+	if not (Play.running or Rec.on or S.wave ~= nil) then return end -- hanya saat match berlangsung
+	Halt.on = true
+	Halt.target = pl
+	Log(("[JOIN] pemain %s (%d) masuk saat match → macro, auto & semua panggilan remote BERHENTI, hanya karakter yang mendatangi pemain itu"):format(pl.Name, pl.UserId))
+	if Play.running then playStop() end
+	if haltUi then pcall(haltUi) end
+end)
+task.spawn(function()
+	local lastJump = 0
+	while alive do
+		task.wait(0.15)
+		if Halt.on and Cfg.stopOnJoin and Halt.target then
+			local pl = Halt.target
+			if not pl.Parent then
+				Halt.target = nil
+				Log("[JOIN] pemain tadi sudah keluar, berhenti mengejar (skrip tetap berhenti, tekan 'Lanjutkan skrip' untuk meneruskan)")
+			else
+				local hum, hrp = getChar()
+				local tch = pl.Character
+				local trp = tch and tch:FindFirstChild("HumanoidRootPart")
+				if hum and hrp and trp then
+					hum:MoveTo(trp.Position)
+					if os.clock() - lastJump > 0.7 then
+						lastJump = os.clock()
+						hum.Jump = true
 					end
 				end
 			end
@@ -1901,7 +1955,7 @@ task.spawn(function()
 			st, logged = {}, {}
 			knownIds = {}
 		end
-		if Cfg.autoAbility then
+		if Cfg.autoAbility and not Halt.on then
 			local rem = R("TowerAction")
 			if rem then
 				local ids, skip = {}, {}
@@ -1925,7 +1979,7 @@ task.spawn(function()
 				for id in pairs(knownIds) do ids[id] = true end
 				local now = os.clock()
 				for id in pairs(ids) do
-					if not (alive and Cfg.autoAbility) then break end
+					if not (alive and Cfg.autoAbility and not Halt.on) then break end
 					local s2 = st[id]
 					if not s2 then s2 = {next = 0, fails = 0} st[id] = s2 end
 					if not skip[id] and now >= s2.next then
@@ -2169,7 +2223,32 @@ toggle(pm, "Jalan ke tower saat Play", Cfg.walkToTower, function(v)
 end)
 pmLabel("Jalan: berhenti saat jarak ke tower (stud, 3 - 100)")
 pmNumber("walkNear", 3, 100, "12")
+toggle(pm, "Berhenti & kejar pemain masuk", Cfg.stopOnJoin, function(v)
+	Cfg.stopOnJoin = v
+	if not v then Halt.on = false Halt.target = nil end
+	saveSettings()
+	Log("Berhenti & kejar pemain yang masuk di tengah match: " .. (v and "ON" or "OFF"))
+end)
+pmLabel("Abaikan pemain (nama / UserId, pisah koma; isi akun clone kamu)")
+do
+	local box = mk("TextBox", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = PANEL, Text = tostring(Cfg.joinIgnore or ""), PlaceholderText = "namaClone,12345678", TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false}, pm)
+	corner(box)
+	box.FocusLost:Connect(function()
+		Cfg.joinIgnore = box.Text
+		saveSettings()
+		Log("Abaikan pemain: " .. tostring(Cfg.joinIgnore))
+	end)
+end
+button(pm, "Lanjutkan skrip (reset berhenti)", PANEL, function()
+	Halt.on = false
+	Halt.target = nil
+	Log("Skrip dilanjutkan. Tekan Play lagi untuk menjalankan macro.")
+end)
 
+haltUi = function()
+	playBtn.Text = "Play"
+	if setMini then setMini() end
+end
 recBtn.MouseButton1Click:Connect(function()
 	if Rec.on then
 		recStop()
@@ -2301,6 +2380,7 @@ local function destroy()
 	Play.running = false
 	pcall(function() hb:Disconnect() end)
 	pcall(function() descConn:Disconnect() end)
+	pcall(function() joinConn:Disconnect() end)
 	pcall(function() gui:Destroy() end)
 end
 env.__TDMACRO = {destroy = destroy}
